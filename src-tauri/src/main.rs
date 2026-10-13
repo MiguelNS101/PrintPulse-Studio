@@ -37,6 +37,9 @@ async fn main() {
             commands::get_printer_telemetry,
             commands::send_printer_action,
             commands::test_cloud_connection,
+            commands::start_camera_preview,
+            commands::stop_camera_preview,
+            commands::grab_rtsp_frame,
         ])
         // Hook de segurança de Ciclo de Vida: intercepta o fechamento para garantir morte de processos órfãos
         .on_window_event(move |_window, event| {

@@ -73,6 +73,8 @@ pub struct SessionMetadata {
 pub struct ActiveProcesses {
     /// FFmpeg para gravação de vídeo contínuo (-c:v copy)
     pub continuous_video_processes: HashMap<String, Child>,
+    /// FFmpeg para streaming ao vivo / preview MJPEG para o frontend
+    pub preview_processes: HashMap<String, Child>,
     /// Handle para o loop de polling do ADB
     pub adb_task_running: Arc<AtomicBool>,
 }
@@ -105,6 +107,7 @@ impl AppState {
             is_session_active: Arc::new(AtomicBool::new(false)),
             processes: Mutex::new(ActiveProcesses {
                 continuous_video_processes: HashMap::new(),
+                preview_processes: HashMap::new(),
                 adb_task_running: Arc::new(AtomicBool::new(false)),
             }),
             snapshot_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -124,10 +127,16 @@ impl AppState {
         procs.adb_task_running.store(false, Ordering::SeqCst);
 
         for (cam_id, mut child) in procs.continuous_video_processes.drain() {
-            log::info!("Enviando sinal de encerramento para FFmpeg da câmera {}", cam_id);
-            // Tenta matar o processo
+            log::info!("Enviando sinal de encerramento para FFmpeg de gravação da câmera {}", cam_id);
             if let Err(e) = child.kill().await {
                 log::error!("Erro ao matar FFmpeg para câmera {}: {}", cam_id, e);
+            }
+        }
+
+        for (cam_id, mut child) in procs.preview_processes.drain() {
+            log::info!("Enviando sinal de encerramento para FFmpeg de preview da câmera {}", cam_id);
+            if let Err(e) = child.kill().await {
+                log::error!("Erro ao matar FFmpeg de preview para câmera {}: {}", cam_id, e);
             }
         }
 

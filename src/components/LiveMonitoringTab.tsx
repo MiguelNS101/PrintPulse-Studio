@@ -67,6 +67,9 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
   // Referência para webcam real caso haja alguma câmera USB conectada
   const videoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
 
+  // Frames em tempo real de câmeras RTSP transmitidos pelo FFmpeg
+  const [rtspFrames, setRtspFrames] = useState<Record<string, string>>({});
+
   useEffect(() => {
     const unsubLogs = bridge.subscribeLogs((newLog) => {
       setLogs((prev) => [newLog, ...prev.slice(0, 199)]);
@@ -78,11 +81,42 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
       setTimeout(() => setPhotoFlash(false), 500);
     });
 
+    // Inicia e se inscreve em streams de câmeras RTSP ativas
+    const unsubsRtsp: Array<() => void> = [];
+
+    cameras.forEach(async (cam) => {
+      if (cam.enabled && cam.cameraType === 'rtsp') {
+        bridge.addLog('info', 'camera', `Iniciando decodificação de preview RTSP para ${cam.name}...`);
+        
+        // Inicia o worker FFmpeg no backend Rust
+        await bridge.startCameraPreview(cam.id, cam.source);
+
+        // Se inscreve para receber os frames JPEG emitidos pelo backend
+        const unsub = bridge.subscribeCameraFrame(cam.id, (frameDataUrl) => {
+          setRtspFrames((prev) => ({ ...prev, [cam.id]: frameDataUrl }));
+        });
+        unsubsRtsp.push(unsub);
+
+        // Dispara uma captura de frame pontual de fallback
+        bridge.grabRtspFrame(cam.source).then((initialFrame) => {
+          if (initialFrame) {
+            setRtspFrames((prev) => ({ ...prev, [cam.id]: initialFrame }));
+          }
+        });
+      }
+    });
+
     return () => {
       unsubLogs();
       unsubPhotos();
+      unsubsRtsp.forEach((unsub) => unsub());
+      cameras.forEach((cam) => {
+        if (cam.cameraType === 'rtsp') {
+          bridge.stopCameraPreview(cam.id);
+        }
+      });
     };
-  }, []);
+  }, [cameras]);
 
   // Inicializa streams reais de webcam para câmeras USB conectadas
   useEffect(() => {
@@ -105,7 +139,6 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
     });
 
     return () => {
-      // Limpeza de streams ao desmontar
       Object.values(videoRefs.current).forEach((el) => {
         if (el && el.srcObject) {
           (el.srcObject as MediaStream).getTracks().forEach((t) => t.stop());
@@ -352,14 +385,47 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
                   muted
                   className="w-full h-full object-cover"
                 />
+              ) : rtspFrames[cam.id] ? (
+                <img
+                  src={rtspFrames[cam.id]}
+                  alt={cam.name}
+                  className="w-full h-full object-cover"
+                />
               ) : (
-                <div className="text-center p-6 text-slate-500 space-y-2">
-                  <Radio className="w-8 h-8 mx-auto text-cyan-600" />
-                  <p className="text-xs text-slate-300 font-medium">Fluxo RTSP: {cam.name}</p>
-                  <p className="text-[11px] text-slate-500 font-mono">{cam.source}</p>
-                  <p className="text-[10px] text-slate-600">
-                    Decodificação contínua ativa pelo backend nativo FFmpeg.
-                  </p>
+                <div className="text-center p-6 text-slate-500 space-y-3">
+                  <div className="w-10 h-10 mx-auto relative flex items-center justify-center">
+                    <div className="w-10 h-10 rounded-full border-2 border-cyan-500/30 border-t-cyan-400 animate-spin" />
+                    <Radio className="w-5 h-5 text-cyan-400 absolute" />
+                  </div>
+                  <div>
+                    <p className="text-xs text-slate-200 font-bold">Conectando ao Fluxo RTSP...</p>
+                    <p className="text-[11px] text-slate-400 font-mono truncate max-w-xs mx-auto mt-0.5">{cam.source}</p>
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      Decodificando stream TCP via FFmpeg. Aguardando keyframe...
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    <button
+                      onClick={async () => {
+                        bridge.addLog('info', 'camera', `Requisitando frame de ${cam.name}...`);
+                        const frame = await bridge.grabRtspFrame(cam.source);
+                        if (frame) {
+                          setRtspFrames((prev) => ({ ...prev, [cam.id]: frame }));
+                        }
+                      }}
+                      className="px-2.5 py-1 text-[11px] bg-slate-800 hover:bg-slate-700 text-cyan-300 rounded-lg border border-cyan-900/60 transition-colors"
+                    >
+                      Capturar Frame
+                    </button>
+                    <button
+                      onClick={() => {
+                        bridge.startCameraPreview(cam.id, cam.source);
+                      }}
+                      className="px-2.5 py-1 text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 transition-colors"
+                    >
+                      Reconectar
+                    </button>
+                  </div>
                 </div>
               )}
 

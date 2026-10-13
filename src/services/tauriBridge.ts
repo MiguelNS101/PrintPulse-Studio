@@ -58,11 +58,69 @@ export class TauriBridge {
     };
   }
 
+  private frameListeners: Record<string, ((frame: string) => void)[]> = {};
+
   public subscribePhotos(callback: (photo: AdbPhotoEvent) => void) {
     this.photoListeners.push(callback);
     return () => {
       this.photoListeners = this.photoListeners.filter((cb) => cb !== callback);
     };
+  }
+
+  public subscribeCameraFrame(cameraId: string, callback: (frame: string) => void) {
+    if (!this.frameListeners[cameraId]) {
+      this.frameListeners[cameraId] = [];
+    }
+    this.frameListeners[cameraId].push(callback);
+
+    if (isTauriEnvironment() && (window as any).__TAURI__?.event?.listen) {
+      (window as any).__TAURI__.event.listen(`rtsp-frame-${cameraId}`, (event: any) => {
+        if (event.payload) {
+          callback(event.payload);
+        }
+      });
+    }
+
+    return () => {
+      if (this.frameListeners[cameraId]) {
+        this.frameListeners[cameraId] = this.frameListeners[cameraId].filter((cb) => cb !== callback);
+      }
+    };
+  }
+
+  public async startCameraPreview(cameraId: string, source: string): Promise<void> {
+    if (isTauriEnvironment() && (window as any).__TAURI__?.core?.invoke) {
+      try {
+        await (window as any).__TAURI__.core.invoke('start_camera_preview', {
+          cameraId,
+          source,
+        });
+        this.addLog('info', 'camera', `Streaming ao vivo iniciado para câmera ${cameraId}`);
+      } catch (e: any) {
+        this.addLog('error', 'camera', `Erro ao iniciar preview: ${e.message || e}`);
+      }
+    }
+  }
+
+  public async stopCameraPreview(cameraId: string): Promise<void> {
+    if (isTauriEnvironment() && (window as any).__TAURI__?.core?.invoke) {
+      try {
+        await (window as any).__TAURI__.core.invoke('stop_camera_preview', { cameraId });
+      } catch (e) {
+        // silencioso
+      }
+    }
+  }
+
+  public async grabRtspFrame(source: string): Promise<string | null> {
+    if (isTauriEnvironment() && (window as any).__TAURI__?.core?.invoke) {
+      try {
+        return await (window as any).__TAURI__.core.invoke('grab_rtsp_frame', { source });
+      } catch (e) {
+        return null;
+      }
+    }
+    return null;
   }
 
   public emitNewPhoto(photo: AdbPhotoEvent) {

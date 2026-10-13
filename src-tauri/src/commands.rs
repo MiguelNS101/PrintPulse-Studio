@@ -190,6 +190,51 @@ pub async fn send_printer_action(config: PrinterConfig, action: PrinterAction) -
     PrinterApiManager::execute_action(&config, action).await
 }
 
+/// Inicia o streaming de preview em tempo real de uma câmera RTSP
+#[tauri::command]
+pub async fn start_camera_preview(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    camera_id: String,
+    source: String,
+) -> Result<String, String> {
+    let mut procs = state.processes.lock().await;
+
+    // Se já houver um preview rodando para essa câmera, encerra o anterior
+    if let Some(mut existing) = procs.preview_processes.remove(&camera_id) {
+        let _ = existing.kill().await;
+    }
+
+    match CameraManager::start_rtsp_preview_worker(app, camera_id.clone(), source) {
+        Ok(child) => {
+            procs.preview_processes.insert(camera_id, child);
+            Ok("Preview RTSP iniciado com sucesso".into())
+        }
+        Err(e) => Err(format!("Falha ao iniciar preview RTSP: {}", e)),
+    }
+}
+
+/// Encerra o streaming de preview de uma câmera RTSP
+#[tauri::command]
+pub async fn stop_camera_preview(
+    state: State<'_, Arc<AppState>>,
+    camera_id: String,
+) -> Result<String, String> {
+    let mut procs = state.processes.lock().await;
+    if let Some(mut child) = procs.preview_processes.remove(&camera_id) {
+        let _ = child.kill().await;
+        Ok("Preview RTSP finalizado".into())
+    } else {
+        Ok("Nenhum preview ativo para essa câmera".into())
+    }
+}
+
+/// Captura um frame estático de uma câmera RTSP
+#[tauri::command]
+pub async fn grab_rtsp_frame(source: String) -> Result<String, String> {
+    CameraManager::grab_single_frame(&source).await
+}
+
 /// Testa integração com Nuvem (S3, Dropbox, Google Drive)
 #[tauri::command]
 pub async fn test_cloud_connection(config: CloudConfig) -> Result<String, String> {

@@ -27,6 +27,7 @@ parking_lot = "0.12"
 dirs = "5.0"
 regex = "1.10"
 walkdir = "2.5"
+base64 = "0.22"
 
 # Compatibilidade de plataformas
 [target.'cfg(target_os = "linux")'.dependencies]

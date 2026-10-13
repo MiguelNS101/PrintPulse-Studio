@@ -1,8 +1,9 @@
 //! Módulo de Câmeras: Detecção de Dispositivos Locais (USB / V4L2 / DirectShow)
-//! e Gerenciamento de Conexões RTSP de Câmeras IP (TP-Link Tapo, etc.)
+//! e Gerenciamento de Conexões RTSP de Câmeras IP (TP-Link Tapo, etc.) com Streaming ao Vivo
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use tauri::{AppHandle, Emitter};
 use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,18 +19,14 @@ pub struct CameraManager;
 
 impl CameraManager {
     /// Detecta dispositivos de vídeo conectados localmente
-    /// No Linux: varre /dev/video* e executa v4l2-ctl se disponível
-    /// No Windows: enumera via MediaFoundation / DirectShow ou ffmpeg -list_devices
     pub async fn enumerate_local_devices() -> Result<Vec<VideoDevice>, String> {
         let mut devices = Vec::new();
 
         #[cfg(target_os = "linux")]
         {
-            // Varredura de /dev/video* no Linux
             for i in 0..16 {
                 let dev_path = format!("/dev/video{}", i);
                 if Path::new(&dev_path).exists() {
-                    // Tenta obter o nome amigável usando v4l2-ctl ou sysfs
                     let name = Self::get_linux_device_name(i).await
                         .unwrap_or_else(|| format!("Câmera USB /dev/video{}", i));
 
@@ -46,7 +43,6 @@ impl CameraManager {
 
         #[cfg(target_os = "windows")]
         {
-            // Varredura no Windows via ffmpeg dshow listing
             let output = Command::new("ffmpeg")
                 .args(["-list_devices", "true", "-f", "dshow", "-i", "dummy"])
                 .output()
@@ -73,7 +69,6 @@ impl CameraManager {
             }
         }
 
-        // Retorna apenas os dispositivos reais encontrados
         Ok(devices)
     }
 
@@ -87,7 +82,6 @@ impl CameraManager {
     }
 
     /// Testa a conectividade com uma Câmera RTSP (ex: TP-Link Tapo C113)
-    /// Realiza um probe rápido de 2 segundos com FFprobe
     pub async fn test_rtsp_stream(rtsp_url: &str) -> Result<String, String> {
         let child = Command::new("ffprobe")
             .args([
@@ -96,7 +90,7 @@ impl CameraManager {
                 "-i", rtsp_url,
                 "-show_entries", "stream=width,height,r_frame_rate,codec_name",
                 "-of", "default=noprint_wrappers=1",
-                "-timeout", "2000000", // 2s timeout
+                "-timeout", "2000000",
             ])
             .output()
             .await
@@ -110,4 +104,106 @@ impl CameraManager {
             Err(format!("Falha na conexão RTSP: {}", if err.is_empty() { "Timeout ou credenciais inválidas" } else { &err }))
         }
     }
+
+    /// Inicia o streaming contínuo de uma câmera RTSP convertendo para frames JPEG e emitindo via Tauri Event
+    pub fn start_rtsp_preview_worker(
+        app: AppHandle,
+        camera_id: String,
+        rtsp_url: String,
+    ) -> Result<tokio::process::Child, String> {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-rtsp_transport", "tcp",
+            "-i", &rtsp_url,
+            "-vf", "fps=15,scale=1280:720:force_original_aspect_ratio=decrease",
+            "-f", "image2pipe",
+            "-vcodec", "mjpeg",
+            "-q:v", "4",
+            "pipe:1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| format!("Falha ao iniciar processo FFmpeg de preview: {}", e))?;
+        let stdout = child.stdout.take().ok_or_else(|| "Falha ao capturar stdout do FFmpeg".to_string())?;
+
+        let cam_id_clone = camera_id.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            use base64::prelude::*;
+
+            let mut reader = tokio::io::BufReader::new(stdout);
+            let mut buffer = Vec::new();
+            let mut temp = [0u8; 16384];
+
+            while let Ok(n) = reader.read(&mut temp).await {
+                if n == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&temp[..n]);
+
+                // Procura pelo delimitador de fim de JPEG: 0xFF, 0xD9
+                while let Some(eoi_pos) = find_jpeg_eoi(&buffer) {
+                    let jpeg_bytes: Vec<u8> = buffer.drain(..=eoi_pos).collect();
+                    if let Some(soi_pos) = find_jpeg_soi(&jpeg_bytes) {
+                        let valid_frame = &jpeg_bytes[soi_pos..];
+                        let b64 = BASE64_STANDARD.encode(valid_frame);
+                        let data_url = format!("data:image/jpeg;base64,{}", b64);
+                        let _ = app.emit(&format!("rtsp-frame-{}", cam_id_clone), &data_url);
+                    }
+                }
+
+                if buffer.len() > 1_000_000 {
+                    buffer.clear();
+                }
+            }
+        });
+
+        Ok(child)
+    }
+
+    /// Captura um único frame da câmera RTSP
+    pub async fn grab_single_frame(source: &str) -> Result<String, String> {
+        let output = Command::new("ffmpeg")
+            .args([
+                "-rtsp_transport", "tcp",
+                "-y",
+                "-i", source,
+                "-vframes", "1",
+                "-f", "image2",
+                "-vcodec", "mjpeg",
+                "-q:v", "3",
+                "pipe:1",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Erro ao capturar frame com FFmpeg: {}", e))?;
+
+        if output.status.success() {
+            use base64::prelude::*;
+            let b64 = BASE64_STANDARD.encode(&output.stdout);
+            Ok(format!("data:image/jpeg;base64,{}", b64))
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).to_string())
+        }
+    }
+}
+
+fn find_jpeg_soi(data: &[u8]) -> Option<usize> {
+    for i in 0..data.len().saturating_sub(1) {
+        if data[i] == 0xFF && data[i + 1] == 0xD8 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_jpeg_eoi(data: &[u8]) -> Option<usize> {
+    for i in 0..data.len().saturating_sub(1) {
+        if data[i] == 0xFF && data[i + 1] == 0xD9 {
+            return Some(i + 1);
+        }
+    }
+    None
 }
