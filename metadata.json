@@ -1,0 +1,6 @@
+{
+  "name": "PrintPulse Studio - Central Multicâmera & Timelapse 3D",
+  "description": "Central Multicâmera de alta performance, monitoramento ao vivo e estúdio de timelapse para impressoras 3D com Bambu Lab A1, ADB Open Camera e backend Tauri v2 Rust.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

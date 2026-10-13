@@ -1,0 +1,457 @@
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  Camera,
+  Play,
+  Square,
+  Zap,
+  Maximize2,
+  Minimize2,
+  Layers,
+  Thermometer,
+  Pause,
+  Clock,
+  HardDrive,
+  FileText,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  Flame,
+  Radio,
+  Video,
+  Eye,
+  ShieldCheck,
+  CheckCircle2,
+  AlertCircle,
+  Smartphone,
+  Sparkles,
+  AlertTriangle,
+} from 'lucide-react';
+import {
+  CameraConfig,
+  SessionMetadata,
+  PrinterTelemetry,
+  LogEvent,
+  AdbPhotoEvent,
+} from '../types';
+import { TauriBridge } from '../services/tauriBridge';
+
+interface LiveMonitoringTabProps {
+  cameras: CameraConfig[];
+  session: SessionMetadata | null;
+  onStartSession: () => void;
+  onStopSession: () => void;
+  onManualTrigger: () => void;
+  printerTelemetry: PrinterTelemetry | null;
+  onPrinterAction: (action: 'pause' | 'resume' | 'toggle_light') => void;
+  powerSaving: boolean;
+}
+
+export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
+  cameras,
+  session,
+  onStartSession,
+  onStopSession,
+  onManualTrigger,
+  printerTelemetry,
+  onPrinterAction,
+  powerSaving,
+}) => {
+  const bridge = TauriBridge.getInstance();
+
+  const [logs, setLogs] = useState<LogEvent[]>(bridge.getLogs());
+  const [isLogsOpen, setIsLogsOpen] = useState(false);
+  const [latestPhoto, setLatestPhoto] = useState<AdbPhotoEvent | null>(null);
+  const [photoFlash, setPhotoFlash] = useState(false);
+  const [logFilter, setLogFilter] = useState<'all' | 'adb' | 'ffmpeg' | 'printer' | 'camera'>('all');
+
+  // Referência para webcam real caso haja alguma câmera USB conectada
+  const videoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
+
+  useEffect(() => {
+    const unsubLogs = bridge.subscribeLogs((newLog) => {
+      setLogs((prev) => [newLog, ...prev.slice(0, 199)]);
+    });
+
+    const unsubPhotos = bridge.subscribePhotos((photo) => {
+      setLatestPhoto(photo);
+      setPhotoFlash(true);
+      setTimeout(() => setPhotoFlash(false), 500);
+    });
+
+    return () => {
+      unsubLogs();
+      unsubPhotos();
+    };
+  }, []);
+
+  // Inicializa streams reais de webcam para câmeras USB conectadas
+  useEffect(() => {
+    cameras.forEach(async (cam) => {
+      if (cam.enabled && cam.cameraType === 'usb' && typeof navigator !== 'undefined' && navigator.mediaDevices) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: cam.id ? { deviceId: { exact: cam.id } } : true,
+            audio: false,
+          });
+          const el = videoRefs.current[cam.id];
+          if (el) {
+            el.srcObject = stream;
+            el.play().catch(() => {});
+          }
+        } catch (e) {
+          // Permissão não concedida ou dispositivo ocupado
+        }
+      }
+    });
+
+    return () => {
+      // Limpeza de streams ao desmontar
+      Object.values(videoRefs.current).forEach((el) => {
+        if (el && el.srcObject) {
+          (el.srcObject as MediaStream).getTracks().forEach((t) => t.stop());
+        }
+      });
+    };
+  }, [cameras]);
+
+  const activeCameras = cameras.filter((c) => c.enabled);
+
+  const filteredLogs = logs.filter((l) => {
+    if (logFilter === 'all') return true;
+    return l.category === logFilter;
+  });
+
+  return (
+    <div className="max-w-7xl mx-auto space-y-4 pb-16">
+      {/* Barra de Controle de Sessão */}
+      <div className="bg-slate-900/90 p-4 rounded-2xl border border-slate-800 shadow-md flex flex-col md:flex-row items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div
+            className={`p-2.5 rounded-xl ${
+              session?.isActive
+                ? 'bg-rose-950/80 text-rose-400 border border-rose-800'
+                : 'bg-slate-800 text-slate-400'
+            }`}
+          >
+            <Radio className={`w-5 h-5 ${session?.isActive ? 'animate-pulse text-rose-500' : ''}`} />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-sm text-white">
+                {session?.isActive ? 'SESSÃO DE GRAVAÇÃO ATIVA' : 'SISTEMA EM MODO STANDBY (PRONTO)'}
+              </span>
+              {session?.isActive && (
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40 animate-pulse">
+                  GRAVANDO EM DISCO
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400 font-mono">
+              {session?.isActive
+                ? `${session.sessionId} • ${session.totalSnapshots} fotos sincronizadas`
+                : 'Inicie uma sessão para começar o monitoramento e gravação sob demanda.'}
+            </p>
+          </div>
+        </div>
+
+        {/* Botões Centrais */}
+        <div className="flex items-center gap-2.5 w-full md:w-auto justify-end">
+          <button
+            onClick={onManualTrigger}
+            disabled={!session?.isActive}
+            className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all ${
+              session?.isActive
+                ? 'bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 shadow-md shadow-cyan-500/20 active:scale-95'
+                : 'bg-slate-800/60 text-slate-500 border border-slate-800 cursor-not-allowed'
+            }`}
+          >
+            <Zap className="w-4 h-4 fill-current" />
+            <span>DISPARO MANUAL DE CAMADA</span>
+          </button>
+
+          {session?.isActive ? (
+            <button
+              onClick={onStopSession}
+              className="px-5 py-2 rounded-xl text-xs font-extrabold bg-rose-600 hover:bg-rose-500 text-white shadow-lg shadow-rose-600/30 flex items-center gap-2 transition-all active:scale-95"
+            >
+              <Square className="w-4 h-4 fill-current" />
+              <span>ENCERRAR SESSÃO</span>
+            </button>
+          ) : (
+            <button
+              onClick={onStartSession}
+              className="px-5 py-2 rounded-xl text-xs font-extrabold bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 shadow-lg shadow-emerald-500/30 flex items-center gap-2 transition-all active:scale-95"
+            >
+              <Play className="w-4 h-4 fill-current" />
+              <span>INICIAR GRAVAÇÃO DA SESSÃO</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Barra de Telemetria (somente se conectada) */}
+      {printerTelemetry && (
+        <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-amber-950/20 p-3.5 rounded-xl border border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-4 flex-wrap">
+            <div className="flex items-center gap-1.5 font-bold text-white">
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
+              <span>IMPRESSORA 3D</span>
+              <span className="text-[10px] text-slate-400 font-mono font-normal">({printerTelemetry.currentFile})</span>
+            </div>
+            <div className="flex items-center gap-1 text-amber-400 font-mono">
+              <Thermometer className="w-3.5 h-3.5" />
+              <span>Bico: {printerTelemetry.nozzleTemp.toFixed(1)} / {printerTelemetry.nozzleTarget}°C</span>
+            </div>
+            <div className="flex items-center gap-1 text-cyan-400 font-mono">
+              <span>Mesa: {printerTelemetry.bedTemp.toFixed(1)} / {printerTelemetry.bedTarget}°C</span>
+            </div>
+            <div className="flex items-center gap-1 text-slate-300 font-mono">
+              <Layers className="w-3.5 h-3.5 text-slate-400" />
+              <span>Camada: {printerTelemetry.currentLayer} de {printerTelemetry.totalLayers}</span>
+            </div>
+            <div className="flex items-center gap-1 text-slate-400 font-mono">
+              <Clock className="w-3.5 h-3.5" />
+              <span>Restante: {Math.floor(printerTelemetry.remainingTimeSeconds / 3600)}h {Math.floor((printerTelemetry.remainingTimeSeconds % 3600) / 60)}m</span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => onPrinterAction(printerTelemetry.state === 'PAUSED' ? 'resume' : 'pause')}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1 transition-all"
+            >
+              {printerTelemetry.state === 'PAUSED' ? <Play className="w-3 h-3 text-emerald-400" /> : <Pause className="w-3 h-3 text-amber-400" />}
+              <span>{printerTelemetry.state === 'PAUSED' ? 'Retomar' : 'Pausar Impressão'}</span>
+            </button>
+            <button
+              onClick={() => onPrinterAction('toggle_light')}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-all"
+              title="Ligar/Desligar LED"
+            >
+              💡 LED
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* AVISO SE NENHUMA CÂMERA ESTIVER CADASTRADA */}
+      {activeCameras.length === 0 && (
+        <div className="bg-slate-900/80 border border-amber-900/50 p-6 rounded-2xl text-center space-y-2">
+          <AlertTriangle className="w-8 h-8 text-amber-400 mx-auto" />
+          <h3 className="text-sm font-bold text-white">Nenhuma Câmera Ativa para Visualização</h3>
+          <p className="text-xs text-slate-400 max-w-md mx-auto">
+            Acesse a aba <strong>1. Dispositivos & Config</strong> para escanear câmeras USB conectadas ou cadastrar uma Câmera IP (RTSP).
+          </p>
+        </div>
+      )}
+
+      {/* GRID ADAPTATIVO DE VÍDEO REAL */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-2 gap-4">
+        {/* QUADRANTE DEDICADO DO CELULAR (OPEN CAMERA VIA ADB) */}
+        <div
+          className={`relative rounded-2xl overflow-hidden border bg-black shadow-lg flex flex-col group transition-all duration-300 ${
+            photoFlash ? 'ring-4 ring-cyan-400 scale-[1.01]' : 'border-emerald-800/60 hover:border-emerald-600'
+          }`}
+        >
+          {/* Header do Quadrante */}
+          <div className="absolute top-0 left-0 right-0 z-20 bg-gradient-to-b from-black/90 via-black/40 to-transparent p-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 rounded-lg bg-emerald-500 text-slate-950 font-bold">
+                <Smartphone className="w-3.5 h-3.5" />
+              </div>
+              <div>
+                <span className="font-bold text-xs text-white drop-shadow">Celular Android (Open Camera via ADB)</span>
+                <span className="block text-[10px] text-emerald-300 font-mono">PASTA: /sdcard/DCIM/OpenCamera</span>
+              </div>
+            </div>
+
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-950/80 text-emerald-300 border border-emerald-700">
+              TIMELAPSE ADB
+            </span>
+          </div>
+
+          {/* Área da Imagem do Celular (sem mockups falsos) */}
+          <div className="relative aspect-video w-full bg-slate-950 flex items-center justify-center overflow-hidden">
+            {latestPhoto?.previewUrl ? (
+              <img src={latestPhoto.previewUrl} alt="Foto Capturada" className="w-full h-full object-contain" />
+            ) : (
+              <div className="text-center p-6 text-slate-500 space-y-2">
+                <Smartphone className="w-10 h-10 mx-auto text-slate-700" />
+                <p className="text-xs text-slate-400 font-medium">Aguardando disparo de fotos do celular...</p>
+                <p className="text-[11px] text-slate-600 max-w-xs mx-auto">
+                  Quando o microswitch acionar a foto ou você clicar em "Disparo Manual", a foto puxada via ADB aparecerá aqui.
+                </p>
+              </div>
+            )}
+
+            {photoFlash && <div className="absolute inset-0 bg-white/40 pointer-events-none animate-ping"></div>}
+
+            {latestPhoto && (
+              <div className="absolute bottom-2 left-2 z-20 bg-black/80 backdrop-blur-sm px-2.5 py-1 rounded-lg border border-slate-800 text-[11px] font-mono flex items-center gap-2 text-slate-200">
+                <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Foto #{latestPhoto.snapshotIndex}</span>
+                <span className="text-slate-500">•</span>
+                <span className="text-slate-400">{latestPhoto.timestamp}</span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* QUADRANTES PARA CÂMERAS CONECTADAS */}
+        {activeCameras.map((cam) => (
+          <div
+            key={cam.id}
+            className="relative rounded-2xl overflow-hidden border border-slate-800 bg-black shadow-lg flex flex-col group hover:border-slate-700 transition-all"
+          >
+            {/* Header */}
+            <div className="absolute top-0 left-0 right-0 z-20 bg-gradient-to-b from-black/90 via-black/40 to-transparent p-3 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <div
+                  className={`p-1.5 rounded-lg ${
+                    cam.cameraType === 'rtsp' ? 'bg-cyan-500 text-slate-950' : 'bg-blue-500 text-white'
+                  }`}
+                >
+                  {cam.cameraType === 'rtsp' ? <Radio className="w-3.5 h-3.5" /> : <Video className="w-3.5 h-3.5" />}
+                </div>
+                <div>
+                  <span className="font-bold text-xs text-white drop-shadow">{cam.name}</span>
+                  <span className="block text-[10px] text-slate-400 font-mono">
+                    {cam.cameraType === 'rtsp' ? 'RTSP TCP' : `USB (${cam.source})`}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {session?.isActive && cam.recordContinuousVideo && !cam.liveViewOnly && (
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-rose-950/80 text-rose-300 border border-rose-700 animate-pulse">
+                    REC VÍDEO
+                  </span>
+                )}
+                {cam.captureTimelapsePhoto && !cam.liveViewOnly && (
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-950/80 text-emerald-300 border border-emerald-700">
+                    TIMELAPSE
+                  </span>
+                )}
+                {cam.liveViewOnly && (
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-950/80 text-cyan-300 border border-cyan-800">
+                    AO VIVO
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Elemento de Vídeo Real */}
+            <div className="relative aspect-video w-full bg-slate-950 flex items-center justify-center overflow-hidden">
+              {cam.cameraType === 'usb' ? (
+                <video
+                  ref={(el) => {
+                    videoRefs.current[cam.id] = el;
+                  }}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <div className="text-center p-6 text-slate-500 space-y-2">
+                  <Radio className="w-8 h-8 mx-auto text-cyan-600" />
+                  <p className="text-xs text-slate-300 font-medium">Fluxo RTSP: {cam.name}</p>
+                  <p className="text-[11px] text-slate-500 font-mono">{cam.source}</p>
+                  <p className="text-[10px] text-slate-600">
+                    Decodificação contínua ativa pelo backend nativo FFmpeg.
+                  </p>
+                </div>
+              )}
+
+              {/* Overlay Inferior */}
+              <div className="absolute bottom-2 left-2 z-20 bg-black/80 backdrop-blur-sm px-2.5 py-1 rounded-lg border border-slate-800 text-[11px] font-mono flex items-center gap-2 text-slate-200">
+                <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
+                <span>{powerSaving ? '15 FPS (Eco)' : `${cam.fps || 30} FPS`}</span>
+                <span className="text-slate-500">•</span>
+                <span className="text-slate-400">{cam.resolution || '1080p'}</span>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Terminal de Logs */}
+      <div className="bg-slate-900/90 rounded-2xl border border-slate-800 shadow-md overflow-hidden">
+        <div
+          onClick={() => setIsLogsOpen(!isLogsOpen)}
+          className="p-3.5 flex items-center justify-between cursor-pointer hover:bg-slate-800/40 transition-colors"
+        >
+          <div className="flex items-center gap-2 text-xs font-bold text-slate-200">
+            <FileText className="w-4 h-4 text-cyan-400" />
+            <span>Terminal & Logs de Eventos em Tempo Real</span>
+            <span className="text-[10px] font-mono bg-slate-800 px-2 py-0.5 rounded text-slate-400">
+              {logs.length} eventos
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-slate-400 font-mono hidden sm:inline">
+              {isLogsOpen ? 'Recolher' : 'Expandir'}
+            </span>
+            {isLogsOpen ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+          </div>
+        </div>
+
+        {isLogsOpen && (
+          <div className="border-t border-slate-800 p-4 space-y-3">
+            <div className="flex items-center gap-2 flex-wrap text-xs">
+              <span className="text-slate-400 font-medium">Filtrar:</span>
+              {(['all', 'adb', 'ffmpeg', 'camera', 'printer', 'cloud'] as const).map((cat) => (
+                <button
+                  key={cat}
+                  onClick={() => setLogFilter(cat as any)}
+                  className={`px-2.5 py-1 rounded-lg font-mono text-[11px] uppercase transition-all ${
+                    logFilter === cat ? 'bg-cyan-500 text-slate-950 font-bold' : 'bg-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+
+            <div className="bg-slate-950 rounded-xl p-3 border border-slate-800/80 max-h-56 overflow-y-auto font-mono text-xs space-y-1">
+              {filteredLogs.map((l) => (
+                <div key={l.id} className="flex items-start gap-2 leading-relaxed">
+                  <span className="text-slate-500 select-none text-[11px]">{l.timestamp}</span>
+                  <span
+                    className={`text-[10px] uppercase px-1 rounded select-none ${
+                      l.category === 'adb'
+                        ? 'bg-emerald-950 text-emerald-400'
+                        : l.category === 'ffmpeg'
+                        ? 'bg-rose-950 text-rose-400'
+                        : l.category === 'printer'
+                        ? 'bg-amber-950 text-amber-400'
+                        : l.category === 'cloud'
+                        ? 'bg-blue-950 text-blue-400'
+                        : 'bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {l.category}
+                  </span>
+                  <span
+                    className={`${
+                      l.level === 'error'
+                        ? 'text-rose-400 font-bold'
+                        : l.level === 'warn'
+                        ? 'text-amber-300'
+                        : l.level === 'success'
+                        ? 'text-emerald-300'
+                        : 'text-slate-300'
+                    }`}
+                  >
+                    {l.message}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
