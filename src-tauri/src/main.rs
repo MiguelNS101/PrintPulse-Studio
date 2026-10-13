@@ -25,7 +25,7 @@ async fn main() {
     let lifecycle_state = app_state.clone();
 
     tauri::Builder::default()
-        .manage((*app_state).clone())
+        .manage(app_state.clone())
         .invoke_handler(tauri::generate_handler![
             commands::scan_usb_cameras,
             commands::test_rtsp_camera,

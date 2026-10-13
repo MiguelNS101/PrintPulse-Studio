@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, State};
 
+use std::sync::Arc;
+
 /// Varre e enumera dispositivos de vídeo locais (USB / V4L2 / DirectShow)
 #[tauri::command]
 pub async fn scan_usb_cameras() -> Result<Vec<VideoDevice>, String> {
@@ -35,7 +37,7 @@ pub async fn test_adb_connection(wifi_address: Option<String>) -> Result<AdbDevi
 #[tauri::command]
 pub async fn start_session(
     app: AppHandle,
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     cameras: Vec<CameraConfig>,
     base_dir: Option<String>,
     power_saving: bool,
@@ -124,7 +126,7 @@ pub async fn start_session(
 
 /// Encerra a sessão ativa com segurança e mata todos os subprocessos filhos
 #[tauri::command]
-pub async fn stop_session(state: State<'_, AppState>) -> Result<String, String> {
+pub async fn stop_session(state: State<'_, Arc<AppState>>) -> Result<String, String> {
     if !state.is_session_active.load(Ordering::SeqCst) {
         return Err("Nenhuma sessão ativa para encerrar.".into());
     }
@@ -142,7 +144,7 @@ pub async fn stop_session(state: State<'_, AppState>) -> Result<String, String> 
 /// Disparo Manual de Foto (simulação de camada da impressora ou pulso de teste)
 #[tauri::command]
 pub async fn trigger_manual_snapshot(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     cameras: Vec<CameraConfig>,
 ) -> Result<u32, String> {
     if !state.is_session_active.load(Ordering::SeqCst) {
