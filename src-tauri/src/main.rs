@@ -9,6 +9,7 @@ mod cloud_storage;
 mod commands;
 mod ffmpeg;
 mod printer_api;
+mod process_utils;
 mod state;
 
 use state::AppState;
@@ -40,6 +41,8 @@ async fn main() {
             commands::start_camera_preview,
             commands::stop_camera_preview,
             commands::grab_rtsp_frame,
+            commands::save_app_config,
+            commands::load_app_config,
         ])
         // Hook de segurança de Ciclo de Vida: intercepta o fechamento para garantir morte de processos órfãos
         .on_window_event(move |_window, event| {

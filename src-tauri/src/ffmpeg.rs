@@ -4,7 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+use crate::process_utils::create_async_command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,14 +69,16 @@ impl FfmpegManager {
         is_rtsp: bool,
         output_file: &Path,
     ) -> Result<Child, String> {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = create_async_command("ffmpeg");
         cmd.stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         if is_rtsp {
             cmd.args([
+                "-y",
                 "-rtsp_transport", "tcp",
+                "-stimeout", "5000000",
                 "-i", source,
                 "-c:v", "copy",
                 "-an", // sem áudio
@@ -109,14 +112,18 @@ impl FfmpegManager {
 
     /// Captura instantânea de um único frame de uma câmera USB ou RTSP
     pub async fn capture_snapshot_frame(source: &str, is_rtsp: bool, output_file: &Path) -> Result<(), String> {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = create_async_command("ffmpeg");
         cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
         if is_rtsp {
             cmd.args([
-                "-rtsp_transport", "tcp",
                 "-y",
+                "-rtsp_transport", "tcp",
+                "-stimeout", "5000000",
+                "-analyzeduration", "1000000",
+                "-probesize", "1000000",
                 "-i", source,
+                "-an",
                 "-frames:v", "1",
                 "-q:v", "2",
                 output_file.to_str().unwrap_or("snapshot.jpg"),
@@ -155,7 +162,7 @@ impl FfmpegManager {
     /// e layouts avançados (Individual, Split 2 telas, Multicam Grid 2x2, PiP)
     pub async fn render_timelapse(req: TimelapseRenderRequest) -> Result<String, String> {
         let output_path = PathBuf::from(&req.session_path).join(&req.output_filename);
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = create_async_command("ffmpeg");
         cmd.arg("-y");
 
         // Constrói filtro de ajuste de cor

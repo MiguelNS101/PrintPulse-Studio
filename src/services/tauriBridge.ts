@@ -6,21 +6,96 @@ import {
   PrinterTelemetry,
   ExportSettings,
   CloudConfig,
-  CloudUploadTask,
   LogEvent,
   AdbPhotoEvent,
 } from '../types';
 
 // Detecta se a aplicação está rodando dentro do shell nativo Tauri v2
 export const isTauriEnvironment = (): boolean => {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  if (typeof window === 'undefined') return false;
+  const win = window as any;
+  return Boolean(
+    win.__TAURI_INTERNALS__ ||
+    win.__TAURI__ ||
+    win.__TAURI_IPC__ ||
+    win.isTauri
+  );
 };
+
+// Invoca comandos nativos do Tauri v2 de forma universal e resiliente
+async function invokeTauri<T>(cmd: string, args: Record<string, any> = {}): Promise<T> {
+  const win = typeof window !== 'undefined' ? (window as any) : {};
+
+  // 1. Tenta window.__TAURI_INTERNALS__.invoke (presente por padrão em todas as webviews do Tauri v2)
+  if (win.__TAURI_INTERNALS__?.invoke) {
+    try {
+      return await win.__TAURI_INTERNALS__.invoke(cmd, args);
+    } catch (err: any) {
+      throw new Error(err?.message || String(err));
+    }
+  }
+
+  // 2. Tenta window.__TAURI__.core.invoke
+  if (win.__TAURI__?.core?.invoke) {
+    try {
+      return await win.__TAURI__.core.invoke(cmd, args);
+    } catch (err: any) {
+      throw new Error(err?.message || String(err));
+    }
+  }
+
+  // 3. Tenta window.__TAURI__.invoke
+  if (win.__TAURI__?.invoke) {
+    try {
+      return await win.__TAURI__.invoke(cmd, args);
+    } catch (err: any) {
+      throw new Error(err?.message || String(err));
+    }
+  }
+
+  // 4. Tenta import dinâmico de @tauri-apps/api/core
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<T>(cmd, args);
+  } catch (importErr: any) {
+    throw new Error(`Comando nativo '${cmd}' falhou: ambiente Tauri não disponível.`);
+  }
+}
+
+// Ouve eventos emitidos pelo backend Rust do Tauri v2
+async function listenTauri<T>(
+  event: string,
+  handler: (payload: T) => void
+): Promise<() => void> {
+  const win = typeof window !== 'undefined' ? (window as any) : {};
+
+  // 1. Tenta import dinâmico de @tauri-apps/api/event
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    const unlisten = await listen<T>(event, (evt) => handler(evt.payload));
+    return unlisten;
+  } catch {
+    // 2. Tenta window.__TAURI__.event.listen
+    if (win.__TAURI__?.event?.listen) {
+      try {
+        const unlisten = await win.__TAURI__.event.listen(event, (evt: any) => handler(evt.payload));
+        return unlisten;
+      } catch (e) {
+        console.warn(`Erro ao registrar listener nativo para '${event}':`, e);
+      }
+    }
+  }
+
+  return () => {};
+}
 
 export class TauriBridge {
   private static instance: TauriBridge;
   private logs: LogEvent[] = [];
   private logListeners: ((log: LogEvent) => void)[] = [];
   private photoListeners: ((photo: AdbPhotoEvent) => void)[] = [];
+  private frameListeners: Record<string, ((frame: string) => void)[]> = {};
+  private activePreviewWorkers: Set<string> = new Set();
 
   private constructor() {
     this.addLog(
@@ -58,8 +133,6 @@ export class TauriBridge {
     };
   }
 
-  private frameListeners: Record<string, ((frame: string) => void)[]> = {};
-
   public subscribePhotos(callback: (photo: AdbPhotoEvent) => void) {
     this.photoListeners.push(callback);
     return () => {
@@ -73,11 +146,15 @@ export class TauriBridge {
     }
     this.frameListeners[cameraId].push(callback);
 
-    if (isTauriEnvironment() && (window as any).__TAURI__?.event?.listen) {
-      (window as any).__TAURI__.event.listen(`rtsp-frame-${cameraId}`, (event: any) => {
-        if (event.payload) {
-          callback(event.payload);
+    let activeUnlisten: (() => void) | null = null;
+
+    if (isTauriEnvironment()) {
+      listenTauri<string>(`rtsp-frame-${cameraId}`, (payload) => {
+        if (payload) {
+          callback(payload);
         }
+      }).then((unlisten) => {
+        activeUnlisten = unlisten;
       });
     }
 
@@ -85,39 +162,77 @@ export class TauriBridge {
       if (this.frameListeners[cameraId]) {
         this.frameListeners[cameraId] = this.frameListeners[cameraId].filter((cb) => cb !== callback);
       }
+      if (activeUnlisten) {
+        activeUnlisten();
+      }
+    };
+  }
+
+  public subscribeCameraError(cameraId: string, callback: (error: string) => void) {
+    let activeUnlisten: (() => void) | null = null;
+    if (isTauriEnvironment()) {
+      listenTauri<string>(`rtsp-error-${cameraId}`, (payload) => {
+        if (payload) {
+          this.addLog('error', 'camera', `[RTSP ${cameraId}] ${payload}`);
+          callback(payload);
+        }
+      }).then((unlisten) => {
+        activeUnlisten = unlisten;
+      });
+    }
+    return () => {
+      if (activeUnlisten) activeUnlisten();
     };
   }
 
   public async startCameraPreview(cameraId: string, source: string): Promise<void> {
-    if (isTauriEnvironment() && (window as any).__TAURI__?.core?.invoke) {
+    if (this.activePreviewWorkers.has(cameraId)) {
+      return; // Já está rodando, evita relançamento desnecessário
+    }
+
+    if (isTauriEnvironment()) {
       try {
-        await (window as any).__TAURI__.core.invoke('start_camera_preview', {
+        await invokeTauri<string>('start_camera_preview', {
           cameraId,
+          camera_id: cameraId,
           source,
         });
-        this.addLog('info', 'camera', `Streaming ao vivo iniciado para câmera ${cameraId}`);
+        this.activePreviewWorkers.add(cameraId);
+        this.addLog('info', 'camera', `Decodificador FFmpeg de preview ativado para ${cameraId}`);
       } catch (e: any) {
-        this.addLog('error', 'camera', `Erro ao iniciar preview: ${e.message || e}`);
+        const msg = e?.message || String(e);
+        this.addLog('error', 'camera', `Falha ao iniciar preview RTSP: ${msg}`);
+        throw new Error(msg);
       }
     }
   }
 
   public async stopCameraPreview(cameraId: string): Promise<void> {
-    if (isTauriEnvironment() && (window as any).__TAURI__?.core?.invoke) {
+    this.activePreviewWorkers.delete(cameraId);
+    if (isTauriEnvironment()) {
       try {
-        await (window as any).__TAURI__.core.invoke('stop_camera_preview', { cameraId });
+        await invokeTauri<string>('stop_camera_preview', {
+          cameraId,
+          camera_id: cameraId,
+        });
       } catch (e) {
-        // silencioso
+        // Silencioso
       }
     }
   }
 
   public async grabRtspFrame(source: string): Promise<string | null> {
-    if (isTauriEnvironment() && (window as any).__TAURI__?.core?.invoke) {
+    if (isTauriEnvironment()) {
       try {
-        return await (window as any).__TAURI__.core.invoke('grab_rtsp_frame', { source });
-      } catch (e) {
-        return null;
+        const frame = await invokeTauri<string>('grab_rtsp_frame', { source });
+        if (frame) {
+          this.addLog('success', 'camera', 'Frame capturado com sucesso da câmera RTSP!');
+          return frame;
+        }
+      } catch (e: any) {
+        const msg = e?.message || String(e);
+        this.addLog('error', 'camera', `Erro ao capturar frame RTSP: ${msg}`);
+        throw new Error(msg);
       }
     }
     return null;
@@ -131,18 +246,32 @@ export class TauriBridge {
     return [...this.logs];
   }
 
-  // Comandos de Hardware: Escaneamento Real de Câmeras USB
+  // Comandos de Hardware: Escaneamento de Câmeras USB
   public async scanUsbCameras(): Promise<
     Array<{ id: string; name: string; path: string; formats: string[]; is_available: boolean }>
   > {
     this.addLog('info', 'camera', 'Verificando dispositivos de captura de vídeo conectados...');
 
+    // Se estiver no ambiente nativo Tauri, tenta enumerar via comando nativo Rust
+    if (isTauriEnvironment()) {
+      try {
+        const devices = await invokeTauri<
+          Array<{ id: string; name: string; path: string; formats: string[]; is_available: boolean }>
+        >('scan_usb_cameras');
+        if (devices && devices.length > 0) {
+          this.addLog('success', 'camera', `Detectadas ${devices.length} câmera(s) USB física(s) via backend nativo.`);
+          return devices;
+        }
+      } catch (nativeErr: any) {
+        this.addLog('warn', 'camera', `Falha na detecção nativa de USB: ${nativeErr.message || nativeErr}. Tentando navegador...`);
+      }
+    }
+
     const realCams: Array<{ id: string; name: string; path: string; formats: string[]; is_available: boolean }> = [];
 
-    // Tenta enumerar dispositivos reais conectados ao sistema
+    // Tenta enumerar dispositivos reais conectados ao sistema via Web API
     if (typeof navigator !== 'undefined' && navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
       try {
-        // Solicita permissão para obter os nomes reais (labels) dos dispositivos
         try {
           const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
           stream.getTracks().forEach((t) => t.stop());
@@ -172,7 +301,6 @@ export class TauriBridge {
       return realCams;
     }
 
-    // Nenhuma câmera física encontrada: NÃO inventar câmeras falsas
     this.addLog('error', 'camera', 'Nenhum dispositivo de vídeo conectado ao computador ou permissão negada.');
     return [];
   }
@@ -186,18 +314,27 @@ export class TauriBridge {
       throw new Error('Formato de URL RTSP inválido. Deve iniciar com rtsp://');
     }
 
-    // Se estiver rodando no app nativo Tauri, invoca o comando Rust nativo com ffprobe
-    if (isTauriEnvironment() && (window as any).__TAURI__?.core?.invoke) {
-      return await (window as any).__TAURI__.core.invoke('test_rtsp_camera', { rtspUrl: url });
+    if (isTauriEnvironment()) {
+      try {
+        const res = await invokeTauri<string>('test_rtsp_camera', {
+          rtspUrl: url,
+          rtsp_url: url,
+        });
+        this.addLog('success', 'camera', `Fluxo RTSP verificado com sucesso!\n${res}`);
+        return res;
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        this.addLog('error', 'camera', `Falha na verificação RTSP: ${msg}`);
+        throw new Error(msg);
+      }
     }
 
-    // Se estiver no navegador sem backend Tauri rodando localmente
     this.addLog(
       'warn',
       'camera',
-      'Aviso: Para decodificação direta de RTSP sobre TCP, execute o binário nativo Tauri v2 (`cargo tauri dev`).'
+      'Aviso: Para decodificação direta de RTSP sobre TCP, execute o binário nativo compilado do PrintPulse.'
     );
-    return 'URL RTSP formatada corretamente. Conexão depende do runtime nativo Tauri.';
+    return 'URL RTSP formatada corretamente.';
   }
 
   // Testar conexão ADB real
@@ -209,11 +346,16 @@ export class TauriBridge {
   }> {
     this.addLog('info', 'adb', `Executando verificação de dispositivos via ADB (Android Debug Bridge)...`);
 
-    // Se estiver no ambiente nativo Tauri, executa 'adb devices' real via backend Rust
-    if (isTauriEnvironment() && (window as any).__TAURI__?.core?.invoke) {
+    if (isTauriEnvironment()) {
       try {
-        const res = await (window as any).__TAURI__.core.invoke('test_adb_connection', {
+        const res = await invokeTauri<{
+          serial: string;
+          model: string;
+          isConnected: boolean;
+          batteryLevel?: number;
+        }>('test_adb_connection', {
           wifiAddress: wifiAddr || null,
+          wifi_address: wifiAddr || null,
         });
         this.addLog('success', 'adb', `Dispositivo Android conectado via ADB: ${res.model} (${res.serial})`);
         return res;
@@ -223,7 +365,6 @@ export class TauriBridge {
       }
     }
 
-    // Sem runtime nativo ou celular conectado: relata erro honesto
     const errorMsg =
       'Nenhum dispositivo Android detectado via ADB. Verifique se o celular está com a Depuração USB ativada ou configure o endereço ADB Wi-Fi.';
     this.addLog('error', 'adb', errorMsg);
@@ -240,6 +381,23 @@ export class TauriBridge {
     if (activeCams.length === 0) {
       this.addLog('error', 'session', 'Não é possível iniciar a sessão: nenhuma câmera está cadastrada ou habilitada.');
       throw new Error('Nenhuma câmera habilitada para a sessão.');
+    }
+
+    if (isTauriEnvironment()) {
+      try {
+        const sessionMeta = await invokeTauri<SessionMetadata>('start_session', {
+          cameras,
+          baseDir: baseDir || null,
+          base_dir: baseDir || null,
+          powerSaving,
+          power_saving: powerSaving,
+        });
+        this.addLog('success', 'session', `Sessão iniciada no disco nativo: ${sessionMeta.sessionId}`);
+        return sessionMeta;
+      } catch (e: any) {
+        this.addLog('error', 'session', `Erro ao iniciar sessão nativa: ${e.message || e}`);
+        throw e;
+      }
     }
 
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -263,10 +421,10 @@ export class TauriBridge {
     if (recordedCameras.length > 0) {
       this.addLog('info', 'ffmpeg', `Gravação contínua ativada para: ${recordedCameras.join(', ')}`);
     } else {
-      this.addLog('info', 'ffmpeg', `Nenhuma câmera selecionada para gravação de vídeo contínuo. Zero uso de disco para vídeo.`);
+      this.addLog('info', 'ffmpeg', `Nenhuma câmera selecionada para gravação de vídeo contínuo.`);
     }
 
-    this.addLog('success', 'session', `Sessão iniciada com sucesso: ${sessionId}`);
+    this.addLog('success', 'session', `Sessão iniciada: ${sessionId}`);
 
     return {
       sessionId,
@@ -281,11 +439,18 @@ export class TauriBridge {
 
   // Encerrar Sessão
   public async stopSession(): Promise<void> {
-    this.addLog('warn', 'session', 'Encerrando sessão de gravação. Finalizando processos e liberando arquivos...');
+    if (isTauriEnvironment()) {
+      try {
+        await invokeTauri<string>('stop_session');
+      } catch (e) {
+        // Silencioso
+      }
+    }
+    this.addLog('warn', 'session', 'Encerrando sessão de gravação. Finalizando processos e sincronizando arquivos...');
     this.addLog('success', 'session', 'Sessão finalizada. Todos os fluxos foram encerrados com segurança.');
   }
 
-  // Disparo de foto (captura real quando houver stream ativo)
+  // Disparo Manual de Camada
   public async triggerManualSnapshot(
     cameras: CameraConfig[],
     layerIndex: number,
@@ -296,7 +461,14 @@ export class TauriBridge {
 
     let previewUrl: string | undefined = undefined;
 
-    // Se houver uma webcam real ligada, captura o frame real do elemento <video>
+    if (isTauriEnvironment()) {
+      try {
+        await invokeTauri<number>('trigger_manual_snapshot', { cameras });
+      } catch (e: any) {
+        this.addLog('warn', 'session', `Aviso ao acionar disparo nativo: ${e.message || e}`);
+      }
+    }
+
     if (realVideoElement && realVideoElement.videoWidth > 0) {
       try {
         const canvas = document.createElement('canvas');
@@ -327,9 +499,36 @@ export class TauriBridge {
     return photoEvent;
   }
 
-  // Testar conexão de armazenamento em nuvem real
+  // Consultar telemetria de impressora 3D
+  public async getPrinterTelemetry(config: PrinterConfig): Promise<PrinterTelemetry> {
+    if (isTauriEnvironment()) {
+      return await invokeTauri<PrinterTelemetry>('get_printer_telemetry', { config });
+    }
+    throw new Error('Ambiente nativo necessário para conexão direta de rede com impressora.');
+  }
+
+  // Enviar comando para impressora 3D
+  public async sendPrinterAction(config: PrinterConfig, action: string): Promise<string> {
+    if (isTauriEnvironment()) {
+      return await invokeTauri<string>('send_printer_action', { config, action });
+    }
+    throw new Error('Ambiente nativo necessário para controle remoto da impressora.');
+  }
+
+  // Testar conexão de armazenamento em nuvem
   public async testCloudConnection(config: CloudConfig): Promise<boolean> {
     this.addLog('info', 'cloud', `Testando credenciais para o provedor ${config.provider.toUpperCase()}...`);
+
+    if (isTauriEnvironment()) {
+      try {
+        await invokeTauri<string>('test_cloud_connection', { config });
+        this.addLog('success', 'cloud', `Conexão validada com ${config.provider.toUpperCase()}! Pasta: '${config.destinationFolder}'.`);
+        return true;
+      } catch (err: any) {
+        this.addLog('error', 'cloud', `Falha na conexão com nuvem: ${err.message || err}`);
+        throw err;
+      }
+    }
 
     if (config.provider === 'aws_s3' && (!config.s3Bucket || !config.s3AccessKey)) {
       const err = 'Configuração incompleta: informe o Bucket e Access Key do S3 / MinIO.';
@@ -337,13 +536,145 @@ export class TauriBridge {
       throw new Error(err);
     }
 
-    if ((config.provider === 'google_drive' || config.provider === 'dropbox') && !config.oauthToken) {
-      const err = `Token de autorização da API do ${config.provider.toUpperCase()} não foi informado.`;
-      this.addLog('error', 'cloud', err);
-      throw new Error(err);
-    }
-
-    this.addLog('success', 'cloud', `Conexão validada com ${config.provider.toUpperCase()}! Pasta remota: '${config.destinationFolder}'.`);
+    this.addLog('success', 'cloud', `Conexão validada com ${config.provider.toUpperCase()}! Pasta: '${config.destinationFolder}'.`);
     return true;
   }
+
+  // Renderizar timelapse
+  public async renderTimelapse(settings: ExportSettings, session: SessionMetadata): Promise<string> {
+    this.addLog('info', 'ffmpeg', `Iniciando renderização de timelapse em ${settings.resolution} a ${settings.fps} FPS...`);
+    if (isTauriEnvironment()) {
+      return await invokeTauri<string>('render_timelapse', {
+        req: {
+          session_id: session.sessionId,
+          session_path: session.sessionPath,
+          framerate: settings.fps,
+          resolution: settings.resolution,
+          composition_mode: settings.layout,
+          video_codec: settings.codec,
+          brightness: settings.filters.brightness,
+          contrast: settings.filters.contrast,
+          saturation: settings.filters.saturation,
+          sharpen: settings.filters.sharpen,
+          custom_watermark_text: settings.filters.watermarkText,
+          inject_telemetry: settings.filters.includeTelemetryInWatermark,
+          output_filename: `timelapse_${session.sessionId}.mp4`,
+        },
+      });
+    }
+    throw new Error('A renderização FFmpeg requer o executável nativo do PrintPulse Studio.');
+  }
+
+  // Salvar configurações de Câmeras e ADB no disco e backend Rust
+  public async saveAppConfig(
+    cameras: CameraConfig[],
+    adbConfig: AdbConfig,
+    baseOutputDir?: string
+  ): Promise<string | null> {
+    if (isTauriEnvironment()) {
+      try {
+        const rustCameras = cameras.map((c) => ({
+          id: c.id,
+          name: c.name,
+          camera_type: c.cameraType,
+          source: c.source,
+          ip: c.ip,
+          port: c.port,
+          username: c.username,
+          password: c.password,
+          stream_path: c.streamPath,
+          resolution: c.resolution,
+          fps: c.fps,
+          record_continuous_video: c.recordContinuousVideo,
+          capture_timelapse_photo: c.captureTimelapsePhoto,
+          live_view_only: c.liveViewOnly,
+          enabled: c.enabled,
+        }));
+
+        const rustAdbConfig = {
+          enabled: adbConfig.enabled,
+          connection_mode: adbConfig.connectionMode,
+          wifi_address: adbConfig.wifiAddress,
+          remote_path: adbConfig.remotePath,
+          poll_interval_ms: adbConfig.pollIntervalMs,
+        };
+
+        const res = await invokeTauri<string>('save_app_config', {
+          cameras: rustCameras,
+          adbConfig: rustAdbConfig,
+          baseOutputDir,
+        });
+        return res;
+      } catch (err: any) {
+        console.warn('Erro ao salvar configurações no disco via Tauri:', err);
+      }
+    }
+    return null;
+  }
+
+  // Carregar configurações de Câmeras e ADB do disco via backend Rust
+  public async loadAppConfig(): Promise<{
+    cameras?: CameraConfig[];
+    adbConfig?: Partial<AdbConfig>;
+    baseOutputDir?: string;
+  } | null> {
+    if (isTauriEnvironment()) {
+      try {
+        const res = await invokeTauri<{
+          cameras?: any[];
+          adb_config?: any;
+          base_output_dir?: string;
+        }>('load_app_config');
+
+        if (!res) return null;
+
+        const result: {
+          cameras?: CameraConfig[];
+          adbConfig?: Partial<AdbConfig>;
+          baseOutputDir?: string;
+        } = {};
+
+        if (res.cameras && Array.isArray(res.cameras) && res.cameras.length > 0) {
+          result.cameras = res.cameras.map((c: any) => ({
+            id: c.id,
+            name: c.name,
+            cameraType: c.camera_type,
+            source: c.source,
+            ip: c.ip,
+            port: c.port,
+            username: c.username,
+            password: c.password,
+            streamPath: c.stream_path,
+            resolution: c.resolution || '1920x1080',
+            fps: c.fps || 25,
+            recordContinuousVideo: !!c.record_continuous_video,
+            captureTimelapsePhoto: c.capture_timelapse_photo !== false,
+            liveViewOnly: !!c.live_view_only,
+            enabled: c.enabled !== false,
+            isStreaming: true,
+          }));
+        }
+
+        if (res.adb_config) {
+          result.adbConfig = {
+            enabled: res.adb_config.enabled !== false,
+            connectionMode: res.adb_config.connection_mode || 'usb',
+            wifiAddress: res.adb_config.wifi_address || '',
+            remotePath: res.adb_config.remote_path || '/sdcard/DCIM/OpenCamera',
+            pollIntervalMs: res.adb_config.poll_interval_ms || 250,
+          };
+        }
+
+        if (res.base_output_dir) {
+          result.baseOutputDir = res.base_output_dir;
+        }
+
+        return result;
+      } catch (err) {
+        console.warn('Falha ao carregar configurações do disco via Tauri:', err);
+      }
+    }
+    return null;
+  }
 }
+

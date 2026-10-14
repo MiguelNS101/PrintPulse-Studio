@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::process::Command;
 use tokio::time::sleep;
+use crate::process_utils::create_async_command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdbDeviceInfo {
@@ -38,7 +38,7 @@ impl AdbManager {
         // Se houver endereço Wi-Fi especificado, tenta conectar primeiro
         if let Some(addr) = wifi_addr {
             if !addr.trim().is_empty() {
-                let _ = Command::new("adb")
+                let _ = create_async_command("adb")
                     .args(["connect", addr])
                     .output()
                     .await;
@@ -46,7 +46,7 @@ impl AdbManager {
         }
 
         // Executa `adb devices -l`
-        let output = Command::new("adb")
+        let output = create_async_command("adb")
             .args(["devices", "-l"])
             .output()
             .await
@@ -86,7 +86,7 @@ impl AdbManager {
         if let Some(dev) = devices.first() {
             // Tenta obter nível de bateria via dumpsys battery
             let mut dev_clone = dev.clone();
-            if let Ok(battery_out) = Command::new("adb")
+            if let Ok(battery_out) = create_async_command("adb")
                 .args(["-s", &dev.serial, "shell", "dumpsys", "battery"])
                 .output()
                 .await
@@ -143,7 +143,7 @@ impl AdbManager {
                                 let local_target_path = local_dest_dir.join(&local_file_name);
 
                                 // Executa adb pull em background
-                                match Command::new("adb")
+                                match create_async_command("adb")
                                     .args(["pull", &remote_file_path, local_target_path.to_str().unwrap_or("")])
                                     .output()
                                     .await
@@ -189,7 +189,7 @@ impl AdbManager {
 
     /// Executa `adb shell ls` na pasta remota do Android
     async fn list_remote_files(remote_path: &str) -> Result<Vec<String>, String> {
-        let output = Command::new("adb")
+        let output = create_async_command("adb")
             .args(["shell", "ls", "-1", remote_path])
             .output()
             .await

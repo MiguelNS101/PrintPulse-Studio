@@ -69,7 +69,11 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
 
   // Frames em tempo real de câmeras RTSP transmitidos pelo FFmpeg
   const [rtspFrames, setRtspFrames] = useState<Record<string, string>>({});
+  const [rtspErrors, setRtspErrors] = useState<Record<string, string>>({});
+  const [capturingFrame, setCapturingFrame] = useState<Record<string, boolean>>({});
+  const [reconnectingCamera, setReconnectingCamera] = useState<Record<string, boolean>>({});
 
+  // Inscrição em logs e fotos do celular (apenas no montagem)
   useEffect(() => {
     const unsubLogs = bridge.subscribeLogs((newLog) => {
       setLogs((prev) => [newLog, ...prev.slice(0, 199)]);
@@ -81,42 +85,65 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
       setTimeout(() => setPhotoFlash(false), 500);
     });
 
-    // Inicia e se inscreve em streams de câmeras RTSP ativas
-    const unsubsRtsp: Array<() => void> = [];
-
-    cameras.forEach(async (cam) => {
-      if (cam.enabled && cam.cameraType === 'rtsp') {
-        bridge.addLog('info', 'camera', `Iniciando decodificação de preview RTSP para ${cam.name}...`);
-        
-        // Inicia o worker FFmpeg no backend Rust
-        await bridge.startCameraPreview(cam.id, cam.source);
-
-        // Se inscreve para receber os frames JPEG emitidos pelo backend
-        const unsub = bridge.subscribeCameraFrame(cam.id, (frameDataUrl) => {
-          setRtspFrames((prev) => ({ ...prev, [cam.id]: frameDataUrl }));
-        });
-        unsubsRtsp.push(unsub);
-
-        // Dispara uma captura de frame pontual de fallback
-        bridge.grabRtspFrame(cam.source).then((initialFrame) => {
-          if (initialFrame) {
-            setRtspFrames((prev) => ({ ...prev, [cam.id]: initialFrame }));
-          }
-        });
-      }
-    });
-
     return () => {
       unsubLogs();
       unsubPhotos();
-      unsubsRtsp.forEach((unsub) => unsub());
-      cameras.forEach((cam) => {
-        if (cam.cameraType === 'rtsp') {
-          bridge.stopCameraPreview(cam.id);
+    };
+  }, []);
+
+  // Chave estável para evitar reconexões infinitas quando outro estado do app mudar
+  const rtspCameras = cameras.filter((cam) => cam.enabled && cam.cameraType === 'rtsp');
+  const rtspKey = rtspCameras.map((c) => `${c.id}:${c.source}`).join('|');
+
+  useEffect(() => {
+    if (rtspCameras.length === 0) return;
+
+    const unsubsRtsp: Array<() => void> = [];
+
+    rtspCameras.forEach((cam) => {
+      bridge.addLog('info', 'camera', `Iniciando decodificação de preview RTSP para ${cam.name}...`);
+
+      // Inicia o worker FFmpeg no backend Rust
+      bridge.startCameraPreview(cam.id, cam.source).catch((err: any) => {
+        setRtspErrors((prev) => ({ ...prev, [cam.id]: err.message || String(err) }));
+      });
+
+      // Se inscreve para receber os frames JPEG emitidos pelo backend
+      const unsubFrame = bridge.subscribeCameraFrame(cam.id, (frameDataUrl) => {
+        setRtspFrames((prev) => ({ ...prev, [cam.id]: frameDataUrl }));
+        // Limpa erro anterior quando os frames começarem a fluir
+        setRtspErrors((prev) => {
+          if (!prev[cam.id]) return prev;
+          const updated = { ...prev };
+          delete updated[cam.id];
+          return updated;
+        });
+      });
+      unsubsRtsp.push(unsubFrame);
+
+      // Se inscreve para capturar logs de erro do processo FFmpeg
+      const unsubErr = bridge.subscribeCameraError(cam.id, (errMsg) => {
+        setRtspErrors((prev) => ({ ...prev, [cam.id]: errMsg }));
+      });
+      unsubsRtsp.push(unsubErr);
+
+      // Dispara uma captura de frame pontual inicial para feedback rápido
+      bridge.grabRtspFrame(cam.source).then((initialFrame) => {
+        if (initialFrame) {
+          setRtspFrames((prev) => ({ ...prev, [cam.id]: initialFrame }));
         }
+      }).catch(() => {
+        // Ignora silenciosamente fallback inicial enquanto o streaming contínuo conecta
+      });
+    });
+
+    return () => {
+      unsubsRtsp.forEach((unsub) => unsub());
+      rtspCameras.forEach((cam) => {
+        bridge.stopCameraPreview(cam.id);
       });
     };
-  }, [cameras]);
+  }, [rtspKey]);
 
   // Inicializa streams reais de webcam para câmeras USB conectadas
   useEffect(() => {
@@ -386,11 +413,121 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
                   className="w-full h-full object-cover"
                 />
               ) : rtspFrames[cam.id] ? (
-                <img
-                  src={rtspFrames[cam.id]}
-                  alt={cam.name}
-                  className="w-full h-full object-cover"
-                />
+                <div className="relative w-full h-full group/frame">
+                  <img
+                    src={rtspFrames[cam.id]}
+                    alt={cam.name}
+                    className="w-full h-full object-cover"
+                  />
+                  {/* Aviso de erro sobreposto preservando o frame já recebido */}
+                  {rtspErrors[cam.id] && (
+                    <div className="absolute top-2 left-2 right-2 px-2.5 py-1.5 bg-slate-950/90 border border-amber-600/60 text-amber-300 text-[11px] rounded backdrop-blur flex items-center justify-between z-20 shadow-lg">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span className="truncate">{rtspErrors[cam.id]}</span>
+                      </div>
+                      <button
+                        onClick={async () => {
+                          setReconnectingCamera((prev) => ({ ...prev, [cam.id]: true }));
+                          try {
+                            await bridge.stopCameraPreview(cam.id);
+                            await bridge.startCameraPreview(cam.id, cam.source);
+                          } catch (e: any) {
+                            setRtspErrors((prev) => ({ ...prev, [cam.id]: e.message || String(e) }));
+                          } finally {
+                            setReconnectingCamera((prev) => ({ ...prev, [cam.id]: false }));
+                          }
+                        }}
+                        disabled={reconnectingCamera[cam.id]}
+                        className="ml-2 text-cyan-300 hover:text-cyan-200 underline font-semibold text-[10px] shrink-0"
+                      >
+                        {reconnectingCamera[cam.id] ? 'Reconectando...' : 'Reconectar'}
+                      </button>
+                    </div>
+                  )}
+                  {/* Botão sutil de captura rápida sob demanda sobre a imagem */}
+                  <div className="absolute top-2 right-2 opacity-0 group-hover/frame:opacity-100 transition-opacity flex items-center gap-1.5 z-20">
+                    <button
+                      onClick={async () => {
+                        setCapturingFrame((prev) => ({ ...prev, [cam.id]: true }));
+                        try {
+                          const frame = await bridge.grabRtspFrame(cam.source);
+                          if (frame) setRtspFrames((prev) => ({ ...prev, [cam.id]: frame }));
+                        } catch (e: any) {
+                          alert(`Erro ao atualizar frame: ${e.message || e}`);
+                        } finally {
+                          setCapturingFrame((prev) => ({ ...prev, [cam.id]: false }));
+                        }
+                      }}
+                      disabled={capturingFrame[cam.id]}
+                      className="px-2 py-1 bg-black/80 hover:bg-black text-cyan-300 text-[10px] font-mono rounded border border-cyan-800 backdrop-blur shadow"
+                      title="Forçar captura de frame estático"
+                    >
+                      {capturingFrame[cam.id] ? 'Capturando...' : '📸 Novo Frame'}
+                    </button>
+                  </div>
+                </div>
+              ) : rtspErrors[cam.id] ? (
+                <div className="text-center p-6 text-rose-400 space-y-3 bg-rose-950/20 w-full h-full flex flex-col items-center justify-center">
+                  <AlertTriangle className="w-8 h-8 text-rose-500 animate-pulse" />
+                  <div>
+                    <p className="text-xs font-bold text-rose-300">Falha ao Conectar Câmera RTSP</p>
+                    <p className="text-[11px] text-rose-400/90 font-mono mt-1 max-w-sm px-2 break-all bg-rose-950/50 py-1 rounded border border-rose-900/50">
+                      {rtspErrors[cam.id]}
+                    </p>
+                    <p className="text-[10px] text-slate-400 mt-2 max-w-xs mx-auto">
+                      Verifique se a impressora/câmera está ligada na mesma rede local e se o usuário e senha estão corretos.
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    <button
+                      onClick={async () => {
+                        setCapturingFrame((prev) => ({ ...prev, [cam.id]: true }));
+                        try {
+                          const frame = await bridge.grabRtspFrame(cam.source);
+                          if (frame) {
+                            setRtspFrames((prev) => ({ ...prev, [cam.id]: frame }));
+                            setRtspErrors((prev) => {
+                              const copy = { ...prev };
+                              delete copy[cam.id];
+                              return copy;
+                            });
+                          }
+                        } catch (e: any) {
+                          setRtspErrors((prev) => ({ ...prev, [cam.id]: e.message || String(e) }));
+                        } finally {
+                          setCapturingFrame((prev) => ({ ...prev, [cam.id]: false }));
+                        }
+                      }}
+                      disabled={capturingFrame[cam.id]}
+                      className="px-3 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-cyan-300 font-medium rounded-lg border border-cyan-800/80 transition-all flex items-center gap-1.5"
+                    >
+                      {capturingFrame[cam.id] ? 'Capturando...' : '📸 Capturar Snapshot'}
+                    </button>
+                    <button
+                      onClick={async () => {
+                        setReconnectingCamera((prev) => ({ ...prev, [cam.id]: true }));
+                        setRtspErrors((prev) => {
+                          const copy = { ...prev };
+                          delete copy[cam.id];
+                          return copy;
+                        });
+                        try {
+                          await bridge.stopCameraPreview(cam.id);
+                          await bridge.startCameraPreview(cam.id, cam.source);
+                        } catch (e: any) {
+                          setRtspErrors((prev) => ({ ...prev, [cam.id]: e.message || String(e) }));
+                        } finally {
+                          setReconnectingCamera((prev) => ({ ...prev, [cam.id]: false }));
+                        }
+                      }}
+                      disabled={reconnectingCamera[cam.id]}
+                      className="px-3 py-1.5 text-xs bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold rounded-lg shadow-md transition-all flex items-center gap-1.5"
+                    >
+                      {reconnectingCamera[cam.id] ? 'Reconectando...' : '🔄 Tentar Novamente'}
+                    </button>
+                  </div>
+                </div>
               ) : (
                 <div className="text-center p-6 text-slate-500 space-y-3">
                   <div className="w-10 h-10 mx-auto relative flex items-center justify-center">
@@ -401,29 +538,46 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
                     <p className="text-xs text-slate-200 font-bold">Conectando ao Fluxo RTSP...</p>
                     <p className="text-[11px] text-slate-400 font-mono truncate max-w-xs mx-auto mt-0.5">{cam.source}</p>
                     <p className="text-[10px] text-slate-500 mt-1">
-                      Decodificando stream TCP via FFmpeg. Aguardando keyframe...
+                      Iniciando decodificador FFmpeg sobre TCP. Aguardando keyframe...
                     </p>
                   </div>
                   <div className="flex items-center justify-center gap-2 pt-1">
                     <button
                       onClick={async () => {
-                        bridge.addLog('info', 'camera', `Requisitando frame de ${cam.name}...`);
-                        const frame = await bridge.grabRtspFrame(cam.source);
-                        if (frame) {
-                          setRtspFrames((prev) => ({ ...prev, [cam.id]: frame }));
+                        setCapturingFrame((prev) => ({ ...prev, [cam.id]: true }));
+                        try {
+                          bridge.addLog('info', 'camera', `Requisitando frame de ${cam.name}...`);
+                          const frame = await bridge.grabRtspFrame(cam.source);
+                          if (frame) {
+                            setRtspFrames((prev) => ({ ...prev, [cam.id]: frame }));
+                          }
+                        } catch (e: any) {
+                          setRtspErrors((prev) => ({ ...prev, [cam.id]: e.message || String(e) }));
+                        } finally {
+                          setCapturingFrame((prev) => ({ ...prev, [cam.id]: false }));
                         }
                       }}
-                      className="px-2.5 py-1 text-[11px] bg-slate-800 hover:bg-slate-700 text-cyan-300 rounded-lg border border-cyan-900/60 transition-colors"
+                      disabled={capturingFrame[cam.id]}
+                      className="px-3 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-cyan-300 font-medium rounded-lg border border-cyan-900/60 transition-colors flex items-center gap-1"
                     >
-                      Capturar Frame
+                      {capturingFrame[cam.id] ? 'Capturando...' : '📸 Capturar Snapshot'}
                     </button>
                     <button
-                      onClick={() => {
-                        bridge.startCameraPreview(cam.id, cam.source);
+                      onClick={async () => {
+                        setReconnectingCamera((prev) => ({ ...prev, [cam.id]: true }));
+                        try {
+                          await bridge.stopCameraPreview(cam.id);
+                          await bridge.startCameraPreview(cam.id, cam.source);
+                        } catch (e: any) {
+                          setRtspErrors((prev) => ({ ...prev, [cam.id]: e.message || String(e) }));
+                        } finally {
+                          setReconnectingCamera((prev) => ({ ...prev, [cam.id]: false }));
+                        }
                       }}
-                      className="px-2.5 py-1 text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 transition-colors"
+                      disabled={reconnectingCamera[cam.id]}
+                      className="px-3 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 transition-colors"
                     >
-                      Reconectar
+                      {reconnectingCamera[cam.id] ? 'Reconectando...' : 'Reconectar'}
                     </button>
                   </div>
                 </div>

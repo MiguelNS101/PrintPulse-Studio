@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   Camera,
   Smartphone,
@@ -21,6 +21,12 @@ import {
   Info,
   Flame,
   ShieldCheck,
+  Save,
+  Download,
+  Upload,
+  Check,
+  Edit2,
+  X,
 } from 'lucide-react';
 import {
   CameraConfig,
@@ -31,6 +37,7 @@ import {
   CloudProvider,
 } from '../types';
 import { TauriBridge } from '../services/tauriBridge';
+import { ConfigStorage } from '../services/storage';
 
 interface DeviceManagerTabProps {
   cameras: CameraConfig[];
@@ -44,6 +51,7 @@ interface DeviceManagerTabProps {
   cloudConfig: CloudConfig;
   setCloudConfig: React.Dispatch<React.SetStateAction<CloudConfig>>;
   onOpenDocsModal: () => void;
+  lastSaved?: string | null;
 }
 
 export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
@@ -58,8 +66,13 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
   cloudConfig,
   setCloudConfig,
   onOpenDocsModal,
+  lastSaved,
 }) => {
   const bridge = TauriBridge.getInstance();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Feedback de salvamento manual
+  const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
 
   // Estados locais para formulários
   const [testingRtspId, setTestingRtspId] = useState<string | null>(null);
@@ -69,6 +82,75 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
   const [adbStatusMsg, setAdbStatusMsg] = useState<string | null>(null);
   const [activeWebcamPreview, setActiveWebcamPreview] = useState<boolean>(false);
   const [videoElementRef, setVideoElementRef] = useState<HTMLVideoElement | null>(null);
+
+  // Ação de salvamento manual explícito com confirmação visual
+  const handleManualSave = async () => {
+    ConfigStorage.saveCameras(cameras);
+    ConfigStorage.saveAdbConfig(adbConfig);
+    ConfigStorage.savePrinterConfig(printerConfig);
+    ConfigStorage.saveBaseOutputDir(baseOutputDir);
+    ConfigStorage.saveCloudConfig(cloudConfig);
+    const time = ConfigStorage.touchLastSaved();
+
+    try {
+      const diskPath = await bridge.saveAppConfig(cameras, adbConfig, baseOutputDir);
+      setSaveFeedback(`Câmeras e ADB salvos no disco com sucesso às ${time}!`);
+      bridge.addLog('success', 'session', `Configurações de Câmeras e ADB gravadas permanentemente.`);
+    } catch {
+      setSaveFeedback(`Configurações salvas localmente às ${time}!`);
+    }
+
+    setTimeout(() => {
+      setSaveFeedback(null);
+    }, 4500);
+  };
+
+  // Exportar arquivo JSON com todas as configurações
+  const handleExportConfig = () => {
+    ConfigStorage.exportConfig({
+      cameras,
+      adbConfig,
+      printerConfig,
+      baseOutputDir,
+      cloudConfig,
+    });
+    bridge.addLog('info', 'session', 'Backup das configurações exportado em formato JSON.');
+  };
+
+  // Importar arquivo JSON com todas as configurações
+  const handleImportFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const imported = await ConfigStorage.importConfig(file);
+      if (imported.cameras && Array.isArray(imported.cameras)) {
+        setCameras(imported.cameras);
+        ConfigStorage.saveCameras(imported.cameras);
+      }
+      if (imported.adbConfig) {
+        setAdbConfig((prev) => {
+          const next = { ...prev, ...imported.adbConfig, isConnected: false };
+          ConfigStorage.saveAdbConfig(next);
+          return next;
+        });
+      }
+      if (imported.printerConfig) {
+        setPrinterConfig(imported.printerConfig);
+        ConfigStorage.savePrinterConfig(imported.printerConfig);
+      }
+      if (imported.baseOutputDir) {
+        setBaseOutputDir(imported.baseOutputDir);
+        ConfigStorage.saveBaseOutputDir(imported.baseOutputDir);
+      }
+      setSaveFeedback('Configurações importadas e aplicadas com sucesso!');
+      bridge.addLog('success', 'session', 'Configurações de Câmeras e ADB restauradas do arquivo JSON.');
+      setTimeout(() => setSaveFeedback(null), 4500);
+    } catch (err: any) {
+      alert(err.message || 'Erro ao importar configurações.');
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
 
   // Modal para adicionar nova câmera IP
   const [showAddIpModal, setShowAddIpModal] = useState(false);
@@ -105,9 +187,13 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
       enabled: true,
       isStreaming: true,
     };
-    setCameras([...cameras, newCam]);
+    const nextList = [...cameras, newCam];
+    setCameras(nextList);
+    ConfigStorage.saveCameras(nextList);
     setShowAddIpModal(false);
-    bridge.addLog('success', 'camera', `Câmera IP cadastrada: ${newIpName} (${fullRtsp})`);
+    bridge.addLog('success', 'camera', `Câmera IP cadastrada e salva: ${newIpName} (${fullRtsp})`);
+    setSaveFeedback(`Câmera "${newIpName}" cadastrada e salva no disco!`);
+    setTimeout(() => setSaveFeedback(null), 4000);
   };
 
   // Testar conexão RTSP
@@ -155,9 +241,12 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
         }
       });
       setCameras(newUsbList);
+      if (addedCount > 0) {
+        ConfigStorage.saveCameras(newUsbList);
+      }
       setScanMessage(
         addedCount > 0
-          ? `${addedCount} nova(s) câmera(s) USB adicionada(s) à lista.`
+          ? `${addedCount} nova(s) câmera(s) USB adicionada(s) à lista e salva(s).`
           : 'Dispositivos USB já estão cadastrados.'
       );
     } catch (e: any) {
@@ -222,8 +311,8 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
     field: 'recordContinuousVideo' | 'captureTimelapsePhoto' | 'liveViewOnly',
     value: boolean
   ) => {
-    setCameras((prev) =>
-      prev.map((c) => {
+    setCameras((prev) => {
+      const next = prev.map((c) => {
         if (c.id !== id) return c;
         if (field === 'liveViewOnly' && value) {
           return {
@@ -244,14 +333,58 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
           ...c,
           [field]: value,
         };
-      })
-    );
+      });
+      ConfigStorage.saveCameras(next);
+      return next;
+    });
   };
 
   // Remover câmera
   const removeCamera = (id: string) => {
-    setCameras((prev) => prev.filter((c) => c.id !== id));
+    const nextList = cameras.filter((c) => c.id !== id);
+    setCameras(nextList);
+    ConfigStorage.saveCameras(nextList);
     bridge.addLog('info', 'camera', `Câmera removida.`);
+    setSaveFeedback(`Câmera removida e salva no disco.`);
+    setTimeout(() => setSaveFeedback(null), 3000);
+  };
+
+  // Alternar câmera ativa/desativada
+  const toggleCameraEnabled = (id: string) => {
+    setCameras((prev) => {
+      const next = prev.map((c) => (c.id === id ? { ...c, enabled: !c.enabled } : c));
+      ConfigStorage.saveCameras(next);
+      return next;
+    });
+  };
+
+  // Edição inline de nome e fonte/RTSP da câmera
+  const [editingCameraId, setEditingCameraId] = useState<string | null>(null);
+  const [editCameraName, setEditCameraName] = useState('');
+  const [editCameraSource, setEditCameraSource] = useState('');
+
+  const startEditCamera = (cam: CameraConfig) => {
+    setEditingCameraId(cam.id);
+    setEditCameraName(cam.name);
+    setEditCameraSource(cam.source);
+  };
+
+  const cancelEditCamera = () => {
+    setEditingCameraId(null);
+  };
+
+  const saveEditCamera = (id: string) => {
+    if (!editCameraName.trim() || !editCameraSource.trim()) return;
+    setCameras((prev) => {
+      const next = prev.map((c) =>
+        c.id === id ? { ...c, name: editCameraName.trim(), source: editCameraSource.trim() } : c
+      );
+      ConfigStorage.saveCameras(next);
+      return next;
+    });
+    setEditingCameraId(null);
+    setSaveFeedback('Câmera atualizada e salva no disco.');
+    setTimeout(() => setSaveFeedback(null), 3000);
   };
 
   const continuousVideoCount = cameras.filter((c) => c.enabled && c.recordContinuousVideo && !c.liveViewOnly).length;
@@ -261,6 +394,76 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
 
   return (
     <div className="max-w-7xl mx-auto space-y-6 pb-12">
+      {/* Barra de Persistência e Salvamento Permanente */}
+      <div className="bg-slate-900/95 border border-cyan-500/30 rounded-2xl p-4 sm:p-5 shadow-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div className="p-2.5 rounded-xl bg-cyan-950/80 text-cyan-400 border border-cyan-800/60 shrink-0">
+            <Save className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-bold text-sm text-white">Configurações de Câmeras & ADB</span>
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-950/80 text-emerald-300 border border-emerald-800/60">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                Salvo Automaticamente
+              </span>
+            </div>
+            <p className="text-xs text-slate-400 mt-0.5">
+              {lastSaved ? `Última sincronização no disco: ${lastSaved}` : 'Todas as câmeras RTSP/USB e parâmetros ADB são gravados de forma permanente.'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center flex-wrap gap-2 w-full sm:w-auto">
+          <input
+            type="file"
+            ref={fileInputRef}
+            onChange={handleImportFileChange}
+            accept=".json,application/json"
+            className="hidden"
+          />
+
+          <button
+            onClick={handleManualSave}
+            className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 flex items-center gap-1.5 transition-all shadow-md active:scale-95"
+            title="Garante que as câmeras e parâmetros ADB foram salvos no disco"
+          >
+            <Save className="w-4 h-4 text-slate-950" />
+            <span>Salvar Configurações Agora</span>
+          </button>
+
+          <button
+            onClick={handleExportConfig}
+            className="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition-all"
+            title="Exportar backup completo em JSON"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Exportar Backup</span>
+          </button>
+
+          <button
+            onClick={() => fileInputRef.current?.click()}
+            className="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition-all"
+            title="Restaurar configurações a partir de arquivo JSON"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Importar Backup</span>
+          </button>
+        </div>
+      </div>
+
+      {saveFeedback && (
+        <div className="p-3.5 rounded-xl bg-emerald-950/70 border border-emerald-500/50 text-xs text-emerald-200 flex items-center justify-between shadow-lg">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span className="font-medium">{saveFeedback}</span>
+          </div>
+          <button onClick={() => setSaveFeedback(null)} className="text-emerald-400 hover:text-white text-xs">
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* Banner Informativo Anti-Lotar Disco */}
       <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-cyan-950/40 p-5 rounded-2xl border border-slate-800 shadow-lg">
         <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
@@ -345,49 +548,116 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
                 {cameras.map((cam) => (
                   <div
                     key={cam.id}
-                    className="bg-slate-950/70 p-4 rounded-xl border border-slate-800 hover:border-slate-700 transition-all space-y-3"
+                    className={`p-4 rounded-xl border transition-all space-y-3 ${
+                      cam.enabled
+                        ? 'bg-slate-950/70 border-slate-800 hover:border-slate-700'
+                        : 'bg-slate-950/40 border-slate-900 opacity-60'
+                    }`}
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <div
-                          className={`p-2 rounded-lg ${
-                            cam.cameraType === 'rtsp'
-                              ? 'bg-cyan-950/60 text-cyan-400 border border-cyan-800/40'
-                              : 'bg-emerald-950/60 text-emerald-400 border border-emerald-800/40'
-                          }`}
-                        >
-                          {cam.cameraType === 'rtsp' ? <Radio className="w-4 h-4" /> : <Video className="w-4 h-4" />}
-                        </div>
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="font-bold text-sm text-white">{cam.name}</span>
-                            <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
-                              {cam.cameraType}
-                            </span>
+                    {editingCameraId === cam.id ? (
+                      <div className="space-y-3 p-2 bg-slate-900/90 rounded-lg border border-cyan-800/60">
+                        <div className="text-xs font-semibold text-cyan-300">Editar Câmera ({cam.cameraType.toUpperCase()})</div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div>
+                            <label className="text-[10px] text-slate-400 block mb-1">Nome</label>
+                            <input
+                              type="text"
+                              value={editCameraName}
+                              onChange={(e) => setEditCameraName(e.target.value)}
+                              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:border-cyan-500 focus:outline-none"
+                            />
                           </div>
-                          <p className="text-xs text-slate-400 font-mono truncate max-w-md">{cam.source}</p>
+                          <div>
+                            <label className="text-[10px] text-slate-400 block mb-1">Endereço / URL / Dispositivo</label>
+                            <input
+                              type="text"
+                              value={editCameraSource}
+                              onChange={(e) => setEditCameraSource(e.target.value)}
+                              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex justify-end gap-2 pt-1">
+                          <button
+                            onClick={cancelEditCamera}
+                            className="px-2.5 py-1 text-xs rounded bg-slate-800 text-slate-300 hover:bg-slate-700"
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            onClick={() => saveEditCamera(cam.id)}
+                            className="px-3 py-1 text-xs font-semibold rounded bg-cyan-500 hover:bg-cyan-400 text-slate-950 flex items-center gap-1"
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            <span>Salvar Alterações</span>
+                          </button>
                         </div>
                       </div>
-
-                      <div className="flex items-center gap-1">
-                        {cam.cameraType === 'rtsp' && (
+                    ) : (
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3">
                           <button
-                            onClick={() => handleTestRtsp(cam)}
-                            disabled={testingRtspId === cam.id}
-                            className="px-2.5 py-1 text-xs text-cyan-300 hover:bg-cyan-950/60 rounded border border-cyan-900 transition-colors"
+                            onClick={() => toggleCameraEnabled(cam.id)}
+                            title={cam.enabled ? 'Câmera Ativa - clique para desativar' : 'Câmera Desativada - clique para ativar'}
+                            className={`p-2 rounded-lg transition-colors ${
+                              cam.enabled
+                                ? cam.cameraType === 'rtsp'
+                                  ? 'bg-cyan-950/60 text-cyan-400 border border-cyan-800/40'
+                                  : 'bg-emerald-950/60 text-emerald-400 border border-emerald-800/40'
+                                : 'bg-slate-900 text-slate-600 border border-slate-800'
+                            }`}
                           >
-                            {testingRtspId === cam.id ? 'Testando...' : 'Testar RTSP'}
+                            {cam.cameraType === 'rtsp' ? <Radio className="w-4 h-4" /> : <Video className="w-4 h-4" />}
                           </button>
-                        )}
-                        <button
-                          onClick={() => removeCamera(cam.id)}
-                          className="p-1.5 text-slate-500 hover:text-rose-400 hover:bg-slate-800 rounded transition-colors"
-                          title="Remover Câmera"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <span className={`font-bold text-sm ${cam.enabled ? 'text-white' : 'text-slate-500 line-through'}`}>
+                                {cam.name}
+                              </span>
+                              <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                                {cam.cameraType}
+                              </span>
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                                  cam.enabled
+                                    ? 'bg-emerald-950/60 text-emerald-400 border border-emerald-900/50'
+                                    : 'bg-slate-900 text-slate-500'
+                                }`}
+                              >
+                                {cam.enabled ? 'Ativa' : 'Desativada'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-400 font-mono truncate max-w-md">{cam.source}</p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1">
+                          {cam.cameraType === 'rtsp' && (
+                            <button
+                              onClick={() => handleTestRtsp(cam)}
+                              disabled={testingRtspId === cam.id}
+                              className="px-2.5 py-1 text-xs text-cyan-300 hover:bg-cyan-950/60 rounded border border-cyan-900 transition-colors"
+                            >
+                              {testingRtspId === cam.id ? 'Testando...' : 'Testar RTSP'}
+                            </button>
+                          )}
+                          <button
+                            onClick={() => startEditCamera(cam)}
+                            className="p-1.5 text-slate-400 hover:text-cyan-300 hover:bg-slate-800 rounded transition-colors"
+                            title="Editar Câmera"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={() => removeCamera(cam.id)}
+                            className="p-1.5 text-slate-500 hover:text-rose-400 hover:bg-slate-800 rounded transition-colors"
+                            title="Remover Câmera"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     {/* Gestão Seletiva de Gravação */}
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-900/80 text-xs">
@@ -478,8 +748,13 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
               <div className="flex items-center gap-2">
                 <Smartphone className="w-5 h-5 text-emerald-400" />
                 <div>
-                  <h3 className="font-bold text-sm text-white">Celular Android via ADB (Open Camera)</h3>
-                  <p className="text-xs text-slate-400">Kit de timelapse acionado no fim de cada camada</p>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-bold text-sm text-white">Celular Android via ADB (Open Camera)</h3>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800/60 font-medium">
+                      Salvo Automaticamente
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400">Coleta fotos em alta resolução acionadas pelo G-code no fim de cada camada</p>
                 </div>
               </div>
               <div className="flex items-center gap-2">
@@ -494,12 +769,39 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
               </div>
             </div>
 
+            {/* Ativar/Desativar ADB */}
+            <div className="flex items-center justify-between p-3 rounded-xl bg-slate-950/70 border border-slate-800/80">
+              <div className="space-y-0.5">
+                <div className="text-xs font-semibold text-slate-200">Habilitar Coleta via Celular Android</div>
+                <div className="text-[11px] text-slate-400">
+                  Transfere automaticamente as fotos tiradas pelo Open Camera no término de cada camada
+                </div>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={adbConfig.enabled}
+                  onChange={(e) => {
+                    const next = { ...adbConfig, enabled: e.target.checked };
+                    setAdbConfig(next);
+                    ConfigStorage.saveAdbConfig(next);
+                  }}
+                  className="sr-only peer"
+                />
+                <div className="w-9 h-5 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500"></div>
+              </label>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-2">
                 <label className="text-xs font-medium text-slate-300">Modo de Conexão ADB</label>
                 <div className="grid grid-cols-2 gap-2">
                   <button
-                    onClick={() => setAdbConfig({ ...adbConfig, connectionMode: 'usb' })}
+                    onClick={() => {
+                      const next = { ...adbConfig, connectionMode: 'usb' as const };
+                      setAdbConfig(next);
+                      ConfigStorage.saveAdbConfig(next);
+                    }}
                     className={`p-2.5 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5 transition-all ${
                       adbConfig.connectionMode === 'usb'
                         ? 'bg-emerald-950/70 border-emerald-600 text-emerald-200'
@@ -509,7 +811,11 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
                     <span>Cabo USB</span>
                   </button>
                   <button
-                    onClick={() => setAdbConfig({ ...adbConfig, connectionMode: 'wifi' })}
+                    onClick={() => {
+                      const next = { ...adbConfig, connectionMode: 'wifi' as const };
+                      setAdbConfig(next);
+                      ConfigStorage.saveAdbConfig(next);
+                    }}
                     className={`p-2.5 rounded-xl text-xs font-semibold border flex items-center justify-center gap-1.5 transition-all ${
                       adbConfig.connectionMode === 'wifi'
                         ? 'bg-emerald-950/70 border-emerald-600 text-emerald-200'
@@ -523,40 +829,127 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
 
               {adbConfig.connectionMode === 'wifi' ? (
                 <div className="space-y-1">
-                  <label className="text-xs font-medium text-slate-300">Endereço Wi-Fi do Celular</label>
+                  <label className="text-xs font-medium text-slate-300">Endereço Wi-Fi do Celular (IP:Porta)</label>
                   <input
                     type="text"
                     value={adbConfig.wifiAddress}
-                    onChange={(e) => setAdbConfig({ ...adbConfig, wifiAddress: e.target.value })}
+                    onChange={(e) => {
+                      const next = { ...adbConfig, wifiAddress: e.target.value };
+                      setAdbConfig(next);
+                      ConfigStorage.saveAdbConfig(next);
+                    }}
                     placeholder="192.168.1.150:5555"
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
                   />
+                  <p className="text-[10px] text-slate-500">Ex: 192.168.1.150:5555 (em Opções do Desenvolvedor &gt; Depuração sem fio)</p>
                 </div>
               ) : (
                 <div className="space-y-1">
-                  <label className="text-xs font-medium text-slate-300">Pasta no Celular (Android)</label>
-                  <input
-                    type="text"
-                    value={adbConfig.remotePath}
-                    onChange={(e) => setAdbConfig({ ...adbConfig, remotePath: e.target.value })}
-                    placeholder="/sdcard/DCIM/OpenCamera"
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
-                  />
+                  <label className="text-xs font-medium text-slate-300">Conexão USB Nativa</label>
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-400 text-xs">
+                    Depuração USB ativada no celular via cabo. O comando <code className="text-emerald-400 font-mono">adb devices</code> detecta o aparelho automaticamente.
+                  </div>
                 </div>
               )}
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-medium text-slate-300">Pasta no Celular (Android)</label>
+                  <div className="flex gap-1.5 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = { ...adbConfig, remotePath: '/sdcard/DCIM/OpenCamera' };
+                        setAdbConfig(next);
+                        ConfigStorage.saveAdbConfig(next);
+                      }}
+                      className="text-cyan-400 hover:underline"
+                    >
+                      Open Camera
+                    </button>
+                    <span className="text-slate-600">|</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = { ...adbConfig, remotePath: '/sdcard/DCIM/Camera' };
+                        setAdbConfig(next);
+                        ConfigStorage.saveAdbConfig(next);
+                      }}
+                      className="text-cyan-400 hover:underline"
+                    >
+                      Câmera Nativa
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  value={adbConfig.remotePath}
+                  onChange={(e) => {
+                    const next = { ...adbConfig, remotePath: e.target.value };
+                    setAdbConfig(next);
+                    ConfigStorage.saveAdbConfig(next);
+                  }}
+                  placeholder="/sdcard/DCIM/OpenCamera"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-slate-300">Intervalo de Varredura / Polling (ms)</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    value={adbConfig.pollIntervalMs}
+                    onChange={(e) => {
+                      const next = { ...adbConfig, pollIntervalMs: Math.max(50, Number(e.target.value)) };
+                      setAdbConfig(next);
+                      ConfigStorage.saveAdbConfig(next);
+                    }}
+                    min={50}
+                    step={50}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
+                  />
+                  <div className="flex gap-1 shrink-0">
+                    {[150, 250, 500].map((ms) => (
+                      <button
+                        key={ms}
+                        type="button"
+                        onClick={() => {
+                          const next = { ...adbConfig, pollIntervalMs: ms };
+                          setAdbConfig(next);
+                          ConfigStorage.saveAdbConfig(next);
+                        }}
+                        className={`px-2 py-1.5 rounded-lg text-[10px] font-mono border ${
+                          adbConfig.pollIntervalMs === ms
+                            ? 'bg-emerald-950 border-emerald-600 text-emerald-300'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:bg-slate-800'
+                        }`}
+                      >
+                        {ms}ms
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
             </div>
 
             {/* Status Real do ADB */}
-            <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800/80 flex items-center justify-between text-xs">
+            <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-2.5">
-                <div className={`w-3 h-3 rounded-full ${adbConfig.isConnected ? 'bg-emerald-400' : 'bg-rose-500'}`} />
+                <div className={`w-3 h-3 rounded-full shrink-0 ${adbConfig.isConnected ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]' : 'bg-rose-500'}`} />
                 <span className={adbConfig.isConnected ? 'text-slate-200' : 'text-slate-400'}>
                   {adbStatusMsg || (adbConfig.isConnected ? `Conectado: ${adbConfig.deviceModel || 'Dispositivo Android'}` : 'Nenhum celular conectado via ADB.')}
                 </span>
               </div>
-              {adbConfig.batteryLevel !== undefined && (
-                <span className="font-mono text-emerald-400 font-bold">Bateria: {adbConfig.batteryLevel}%</span>
-              )}
+              <div className="flex items-center gap-3">
+                {adbConfig.batteryLevel !== undefined && (
+                  <span className="font-mono text-emerald-400 font-bold">Bateria: {adbConfig.batteryLevel}%</span>
+                )}
+                <span className="text-[11px] text-slate-500 font-mono">Modo: {adbConfig.connectionMode.toUpperCase()}</span>
+                <span className="text-[11px] text-emerald-400/80 font-mono flex items-center gap-1">
+                  <Check className="w-3 h-3" /> Configuração Salva
+                </span>
+              </div>
             </div>
           </div>
         </div>

@@ -240,3 +240,96 @@ pub async fn grab_rtsp_frame(source: String) -> Result<String, String> {
 pub async fn test_cloud_connection(config: CloudConfig) -> Result<String, String> {
     CloudStorageManager::test_cloud_connection(&config).await
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AppConfigFile {
+    pub cameras: Option<Vec<crate::state::CameraConfig>>,
+    pub adb_config: Option<crate::state::AdbConfig>,
+    pub base_output_dir: Option<String>,
+}
+
+/// Salva permanentemente as configurações de câmeras e ADB no disco e sincroniza com o AppState
+#[tauri::command]
+pub async fn save_app_config(
+    state: State<'_, Arc<AppState>>,
+    cameras: Vec<crate::state::CameraConfig>,
+    adb_config: crate::state::AdbConfig,
+    base_output_dir: Option<String>,
+) -> Result<String, String> {
+    // 1. Atualizar o estado em memória
+    {
+        let mut cam_map = state.cameras.write().await;
+        cam_map.clear();
+        for cam in &cameras {
+            cam_map.insert(cam.id.clone(), cam.clone());
+        }
+    }
+    {
+        *state.adb_config.write().await = adb_config.clone();
+    }
+    if let Some(ref dir) = base_output_dir {
+        *state.base_output_dir.write().await = PathBuf::from(dir);
+    }
+
+    // 2. Persistir no diretório de configuração do usuário
+    let config_dir = dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PrintPulseStudio");
+    let _ = fs::create_dir_all(&config_dir);
+    let config_path = config_dir.join("config.json");
+
+    let payload = AppConfigFile {
+        cameras: Some(cameras),
+        adb_config: Some(adb_config),
+        base_output_dir,
+    };
+
+    let json_str = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Erro ao serializar configurações: {}", e))?;
+    fs::write(&config_path, json_str)
+        .map_err(|e| format!("Erro ao salvar arquivo de configuração: {}", e))?;
+
+    log::info!("Configurações persistidas com sucesso em: {:?}", config_path);
+    Ok(config_path.to_string_lossy().to_string())
+}
+
+/// Carrega configurações salvas do disco e sincroniza com o AppState
+#[tauri::command]
+pub async fn load_app_config(
+    state: State<'_, Arc<AppState>>,
+) -> Result<AppConfigFile, String> {
+    let config_dir = dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PrintPulseStudio");
+    let config_path = config_dir.join("config.json");
+
+    if !config_path.exists() {
+        return Ok(AppConfigFile {
+            cameras: None,
+            adb_config: None,
+            base_output_dir: None,
+        });
+    }
+
+    let contents = fs::read_to_string(&config_path)
+        .map_err(|e| format!("Erro ao ler arquivo de configuração: {}", e))?;
+    let config: AppConfigFile = serde_json::from_str(&contents)
+        .map_err(|e| format!("Erro ao decodificar JSON de configuração: {}", e))?;
+
+    if let Some(ref cams) = config.cameras {
+        let mut cam_map = state.cameras.write().await;
+        cam_map.clear();
+        for cam in cams {
+            cam_map.insert(cam.id.clone(), cam.clone());
+        }
+    }
+    if let Some(ref adb) = config.adb_config {
+        *state.adb_config.write().await = adb.clone();
+    }
+    if let Some(ref dir) = config.base_output_dir {
+        *state.base_output_dir.write().await = PathBuf::from(dir);
+    }
+
+    Ok(config)
+}
+

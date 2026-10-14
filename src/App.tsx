@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Header } from './components/Header';
 import { DeviceManagerTab } from './components/DeviceManagerTab';
 import { LiveMonitoringTab } from './components/LiveMonitoringTab';
@@ -20,6 +20,40 @@ import {
   CloudConfig,
 } from './types';
 import { TauriBridge } from './services/tauriBridge';
+import { ConfigStorage } from './services/storage';
+
+const DEFAULT_ADB_CONFIG: AdbConfig = {
+  enabled: true,
+  connectionMode: 'usb',
+  wifiAddress: '',
+  remotePath: '/sdcard/DCIM/OpenCamera',
+  pollIntervalMs: 250,
+  isConnected: false,
+  deviceModel: undefined,
+  serial: undefined,
+  batteryLevel: undefined,
+};
+
+const DEFAULT_PRINTER_CONFIG: PrinterConfig = {
+  id: 'printer_local',
+  name: 'Bambu Lab A1',
+  brand: 'bambu_lab',
+  hostAddress: '',
+  port: 8883,
+  accessCode: '',
+  serialNumber: '',
+  isConnected: false,
+};
+
+const DEFAULT_CLOUD_CONFIG: CloudConfig = {
+  enabled: false,
+  provider: 'aws_s3',
+  autoUploadOnSessionEnd: false,
+  uploadVideos: false,
+  uploadPhotos: false,
+  destinationFolder: '3D_Prints/Timelapses',
+  isConnected: false,
+};
 
 export default function App() {
   const bridge = TauriBridge.getInstance();
@@ -27,50 +61,26 @@ export default function App() {
   // Navegação entre as 3 abas principais (inicia em dispositivos para configuração real)
   const [activeTab, setActiveTab] = useState<'devices' | 'live' | 'studio'>('devices');
 
-  // Câmeras cadastradas pelo usuário ou detectadas (sem mockups ou dispositivos falsos)
-  const [cameras, setCameras] = useState<CameraConfig[]>([]);
+  // Câmeras cadastradas pelo usuário ou detectadas (persistidas automaticamente)
+  const [cameras, setCameras] = useState<CameraConfig[]>(() => ConfigStorage.loadCameras());
 
-  // Configuração Celular Android via ADB (inicia desconectado até teste real)
-  const [adbConfig, setAdbConfig] = useState<AdbConfig>({
-    enabled: true,
-    connectionMode: 'usb',
-    wifiAddress: '',
-    remotePath: '/sdcard/DCIM/OpenCamera',
-    pollIntervalMs: 250,
-    isConnected: false,
-    deviceModel: undefined,
-    serial: undefined,
-    batteryLevel: undefined,
-  });
+  // Configuração Celular Android via ADB (persistida automaticamente)
+  const [adbConfig, setAdbConfig] = useState<AdbConfig>(() => ConfigStorage.loadAdbConfig(DEFAULT_ADB_CONFIG));
 
   // Diretório do projeto
-  const [baseOutputDir, setBaseOutputDir] = useState<string>('~/PrintPulse_Timelapses');
+  const [baseOutputDir, setBaseOutputDir] = useState<string>(() => ConfigStorage.loadBaseOutputDir('~/PrintPulse_Timelapses'));
 
-  // Impressora 3D (inicia desconectada até teste real)
-  const [printerConfig, setPrinterConfig] = useState<PrinterConfig>({
-    id: 'printer_local',
-    name: 'Bambu Lab A1',
-    brand: 'bambu_lab',
-    hostAddress: '',
-    port: 8883,
-    accessCode: '',
-    serialNumber: '',
-    isConnected: false,
-  });
+  // Impressora 3D
+  const [printerConfig, setPrinterConfig] = useState<PrinterConfig>(() => ConfigStorage.loadPrinterConfig(DEFAULT_PRINTER_CONFIG));
 
   // Telemetria da impressora 3D (null até que uma impressora real seja conectada)
   const [printerTelemetry, setPrinterTelemetry] = useState<PrinterTelemetry | null>(null);
 
   // Armazenamento em Nuvem
-  const [cloudConfig, setCloudConfig] = useState<CloudConfig>({
-    enabled: false,
-    provider: 'aws_s3',
-    autoUploadOnSessionEnd: false,
-    uploadVideos: false,
-    uploadPhotos: false,
-    destinationFolder: '3D_Prints/Timelapses',
-    isConnected: false,
-  });
+  const [cloudConfig, setCloudConfig] = useState<CloudConfig>(() => ConfigStorage.loadCloudConfig(DEFAULT_CLOUD_CONFIG));
+
+  // Timestamp do último salvamento para exibição na UI
+  const [lastSaved, setLastSaved] = useState<string | null>(() => ConfigStorage.getLastSaved());
 
   // Estado da Sessão Ativa
   const [session, setSession] = useState<SessionMetadata | null>(null);
@@ -82,6 +92,63 @@ export default function App() {
   const [showPowerModal, setShowPowerModal] = useState<boolean>(false);
   const [showDocsModal, setShowDocsModal] = useState<boolean>(false);
   const [showGuideModal, setShowGuideModal] = useState<boolean>(false);
+
+  // Carrega configurações do disco nativo Tauri na inicialização (se disponíveis e mais recentes)
+  const isInitialMount = useRef(true);
+  useEffect(() => {
+    let isMounted = true;
+    (async () => {
+      try {
+        const diskConfig = await bridge.loadAppConfig();
+        if (isMounted && diskConfig) {
+          if (diskConfig.cameras && diskConfig.cameras.length > 0 && cameras.length === 0) {
+            setCameras(diskConfig.cameras);
+            ConfigStorage.saveCameras(diskConfig.cameras);
+          }
+          if (diskConfig.adbConfig) {
+            setAdbConfig((prev) => {
+              const merged = { ...prev, ...diskConfig.adbConfig, isConnected: false };
+              ConfigStorage.saveAdbConfig(merged);
+              return merged;
+            });
+          }
+          if (diskConfig.baseOutputDir && diskConfig.baseOutputDir.trim()) {
+            setBaseOutputDir(diskConfig.baseOutputDir);
+            ConfigStorage.saveBaseOutputDir(diskConfig.baseOutputDir);
+          }
+        }
+      } catch (e) {
+        console.warn('Erro ao checar configurações do disco Tauri:', e);
+      }
+    })();
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  // Salvamento automático contínuo de Câmeras e ADB
+  useEffect(() => {
+    if (isInitialMount.current) {
+      isInitialMount.current = false;
+      return;
+    }
+    ConfigStorage.saveCameras(cameras);
+    ConfigStorage.saveAdbConfig(adbConfig);
+    ConfigStorage.savePrinterConfig(printerConfig);
+    ConfigStorage.saveBaseOutputDir(baseOutputDir);
+    ConfigStorage.saveCloudConfig(cloudConfig);
+    const updatedTime = ConfigStorage.touchLastSaved();
+    setLastSaved(updatedTime);
+
+    // Sincroniza com o backend Rust nativo se em execução
+    const timer = setTimeout(() => {
+      bridge.saveAppConfig(cameras, adbConfig, baseOutputDir).catch((err) => {
+        console.warn('Falha na sincronização com Tauri backend:', err);
+      });
+    }, 400);
+
+    return () => clearTimeout(timer);
+  }, [cameras, adbConfig, printerConfig, baseOutputDir, cloudConfig]);
 
   // Iniciar Sessão
   const handleStartSession = async () => {
@@ -180,6 +247,7 @@ export default function App() {
             cloudConfig={cloudConfig}
             setCloudConfig={setCloudConfig}
             onOpenDocsModal={() => setShowDocsModal(true)}
+            lastSaved={lastSaved}
           />
         )}
 
