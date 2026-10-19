@@ -37,3 +37,11 @@ libc = "0.2"
 [target.'cfg(target_os = "windows")'.dependencies]
 # Dependências específicas para Windows (MediaFoundation / DirectShow)
 windows = { version = "0.56", features = ["Win32_Foundation", "Win32_Media_MediaFoundation"] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+

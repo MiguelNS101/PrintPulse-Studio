@@ -3,6 +3,7 @@ import { CameraConfig, AdbConfig, PrinterConfig, CloudConfig } from '../types';
 export const STORAGE_KEYS = {
   CAMERAS: 'printpulse_cameras',
   ADB_CONFIG: 'printpulse_adb_config',
+  ADB_LAST_IP: 'printpulse_adb_last_ip',
   PRINTER_CONFIG: 'printpulse_printer_config',
   BASE_OUTPUT_DIR: 'printpulse_base_output_dir',
   CLOUD_CONFIG: 'printpulse_cloud_config',
@@ -19,6 +20,29 @@ export interface AppStoredConfig {
 }
 
 export class ConfigStorage {
+  /**
+   * Salva o IP do ADB isoladamente para garantia permanente
+   */
+  public static saveAdbIp(ip: string): void {
+    if (!ip || !ip.trim()) return;
+    try {
+      localStorage.setItem(STORAGE_KEYS.ADB_LAST_IP, ip.trim());
+    } catch (e) {
+      console.warn('Falha ao salvar IP ADB:', e);
+    }
+  }
+
+  /**
+   * Recupera o último IP do ADB salvo
+   */
+  public static getLastAdbIp(): string {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.ADB_LAST_IP) || '';
+    } catch {
+      return '';
+    }
+  }
+
   /**
    * Salva as configurações de Câmeras no localStorage
    */
@@ -54,11 +78,16 @@ export class ConfigStorage {
    */
   public static saveAdbConfig(config: AdbConfig): void {
     try {
+      const resolvedIp = (config.wifiAddress || '').trim() || this.getLastAdbIp();
+      if (resolvedIp) {
+        this.saveAdbIp(resolvedIp);
+      }
+
       // Salva preservando dados de configuração sem travar status de conexão transitório
       const toStore: AdbConfig = {
         enabled: config.enabled ?? true,
         connectionMode: config.connectionMode || 'usb',
-        wifiAddress: config.wifiAddress || '',
+        wifiAddress: resolvedIp,
         remotePath: config.remotePath || '/sdcard/DCIM/OpenCamera',
         pollIntervalMs: config.pollIntervalMs || 250,
         isConnected: false,
@@ -78,13 +107,21 @@ export class ConfigStorage {
    */
   public static loadAdbConfig(defaultConfig: AdbConfig): AdbConfig {
     try {
+      const savedIp = this.getLastAdbIp();
       const data = localStorage.getItem(STORAGE_KEYS.ADB_CONFIG);
       if (data) {
         const parsed = JSON.parse(data);
         return {
           ...defaultConfig,
           ...parsed,
+          wifiAddress: (parsed.wifiAddress || '').trim() || savedIp || defaultConfig.wifiAddress,
           isConnected: false, // Inicializa desconectado até novo teste
+        };
+      }
+      if (savedIp) {
+        return {
+          ...defaultConfig,
+          wifiAddress: savedIp,
         };
       }
     } catch (e) {

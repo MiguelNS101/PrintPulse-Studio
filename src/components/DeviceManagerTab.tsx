@@ -79,6 +79,9 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
   const [scanningUsb, setScanningUsb] = useState(false);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
   const [testingAdb, setTestingAdb] = useState(false);
+  const [enablingTcpip, setEnablingTcpip] = useState(false);
+  const [testingPhoto, setTestingPhoto] = useState(false);
+  const [testPhotoResult, setTestPhotoResult] = useState<string | null>(null);
   const [adbStatusMsg, setAdbStatusMsg] = useState<string | null>(null);
   const [activeWebcamPreview, setActiveWebcamPreview] = useState<boolean>(false);
   const [videoElementRef, setVideoElementRef] = useState<HTMLVideoElement | null>(null);
@@ -160,6 +163,7 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
   const [newIpUser, setNewIpUser] = useState('');
   const [newIpPass, setNewIpPass] = useState('');
   const [newIpPath, setNewIpPath] = useState('/stream1');
+  const [newIpTransport, setNewIpTransport] = useState<'tcp' | 'udp' | 'auto'>('tcp');
 
   // Adicionar Câmera IP
   const handleAddIpCamera = () => {
@@ -168,7 +172,8 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
       return;
     }
     const authPart = newIpUser ? `${newIpUser}:${newIpPass}@` : '';
-    const fullRtsp = `rtsp://${authPart}${newIpHost}:${newIpPort}${newIpPath.startsWith('/') ? '' : '/'}${newIpPath}`;
+    const transportQuery = newIpTransport === 'udp' ? '?transport=udp' : newIpTransport === 'auto' ? '?transport=auto' : '';
+    const fullRtsp = `rtsp://${authPart}${newIpHost}:${newIpPort}${newIpPath.startsWith('/') ? '' : '/'}${newIpPath}${transportQuery}`;
     const newCam: CameraConfig = {
       id: `rtsp_${Date.now()}`,
       name: newIpName,
@@ -181,7 +186,7 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
       streamPath: newIpPath,
       resolution: '1920x1080',
       fps: 25,
-      recordContinuousVideo: false,
+      recordContinuousVideo: true,
       captureTimelapsePhoto: true,
       liveViewOnly: false,
       enabled: true,
@@ -231,7 +236,7 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
             source: dev.path,
             resolution: dev.formats[0] || '1080p',
             fps: 30,
-            recordContinuousVideo: false,
+            recordContinuousVideo: true,
             captureTimelapsePhoto: true,
             liveViewOnly: false,
             enabled: true,
@@ -302,6 +307,38 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
       setAdbStatusMsg(err.message || 'Erro ao conectar via ADB.');
     } finally {
       setTestingAdb(false);
+    }
+  };
+
+  // Ativar Modo Wi-Fi (adb tcpip 5555) via USB
+  const handleEnableTcpip = async () => {
+    setEnablingTcpip(true);
+    setAdbStatusMsg(null);
+    try {
+      const res = await bridge.enableAdbTcpip(5555);
+      alert(res);
+      setAdbStatusMsg('Porta TCP 5555 aberta no celular! Agora digite o IP e clique em "Testar Conexão ADB".');
+    } catch (err: any) {
+      alert(`Falha ao ativar modo Wi-Fi no celular: ${err.message || err}`);
+    } finally {
+      setEnablingTcpip(false);
+    }
+  };
+
+  // Testar Disparo e Captura de Foto Real via ADB
+  const handleTestPhotoCapture = async () => {
+    setTestingPhoto(true);
+    setTestPhotoResult(null);
+    try {
+      const photo = await bridge.testAdbPhotoCapture(adbConfig.remotePath);
+      if (photo.previewUrl) {
+        setTestPhotoResult(photo.previewUrl);
+      }
+      alert(`Foto capturada e recebida com sucesso via ADB!\nArquivo: ${photo.filename}\nTamanho: ${Math.round(photo.sizeBytes / 1024)} KB`);
+    } catch (err: any) {
+      alert(`Falha no teste de captura de foto: ${err.message || err}`);
+    } finally {
+      setTestingPhoto(false);
     }
   };
 
@@ -757,7 +794,16 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
                   <p className="text-xs text-slate-400">Coleta fotos em alta resolução acionadas pelo G-code no fim de cada camada</p>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={handleTestPhotoCapture}
+                  disabled={testingPhoto || !adbConfig.isConnected}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-700/60 flex items-center gap-1.5 transition-all shadow-sm disabled:opacity-50"
+                  title="Dispara o obturador do celular via ADB e sincroniza a foto imediatamente"
+                >
+                  <Camera className={`w-3.5 h-3.5 ${testingPhoto ? 'animate-pulse' : ''}`} />
+                  <span>{testingPhoto ? 'Capturando...' : '📸 Testar Foto'}</span>
+                </button>
                 <button
                   onClick={handleTestAdb}
                   disabled={testingAdb}
@@ -774,7 +820,7 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
               <div className="space-y-0.5">
                 <div className="text-xs font-semibold text-slate-200">Habilitar Coleta via Celular Android</div>
                 <div className="text-[11px] text-slate-400">
-                  Transfere automaticamente as fotos tiradas pelo Open Camera no término de cada camada
+                  Transfere automaticamente as fotos tiradas pelo Open Camera / Câmera no término de cada camada
                 </div>
               </div>
               <label className="relative inline-flex items-center cursor-pointer">
@@ -790,6 +836,30 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
                 />
                 <div className="w-9 h-5 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500"></div>
               </label>
+            </div>
+
+            {/* Helper para Ativação do Modo Wi-Fi via USB */}
+            <div className="p-3.5 rounded-xl bg-emerald-950/20 border border-emerald-900/50 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+              <div className="space-y-1">
+                <div className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                  <Radio className="w-4 h-4 text-emerald-400" />
+                  <span>Como conectar o ADB sem fio (Wi-Fi):</span>
+                </div>
+                <p className="text-[11px] text-slate-400 max-w-lg">
+                  1. Conecte o celular no <strong>cabo USB</strong> com Depuração USB ativada.<br />
+                  2. Clique no botão ao lado para abrir a porta 5555 (<code className="text-emerald-400 font-mono">adb tcpip 5555</code>).<br />
+                  3. Em seguida, já pode desconectar o cabo, digitar o IP do celular abaixo e clicar em <strong>Testar Conexão</strong>!
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleEnableTcpip}
+                disabled={enablingTcpip}
+                className="px-3 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-slate-950 flex items-center gap-2 transition-all shrink-0 shadow-sm disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${enablingTcpip ? 'animate-spin' : ''}`} />
+                <span>{enablingTcpip ? 'Ativando...' : '📶 Ativar Modo Wi-Fi (tcpip 5555)'}</span>
+              </button>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -837,11 +907,12 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
                       const next = { ...adbConfig, wifiAddress: e.target.value };
                       setAdbConfig(next);
                       ConfigStorage.saveAdbConfig(next);
+                      ConfigStorage.saveAdbIp(e.target.value);
                     }}
                     placeholder="192.168.1.150:5555"
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
                   />
-                  <p className="text-[10px] text-slate-500">Ex: 192.168.1.150:5555 (em Opções do Desenvolvedor &gt; Depuração sem fio)</p>
+                  <p className="text-[10px] text-slate-500">Ex: 192.168.1.150:5555 (em Configurações &gt; Wi-Fi do celular)</p>
                 </div>
               ) : (
                 <div className="space-y-1">
@@ -958,11 +1029,22 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
         <div className="space-y-6">
           {/* Diretório de Saída */}
           <div className="bg-slate-900/90 rounded-2xl border border-slate-800 p-5 shadow-sm space-y-3">
-            <div className="flex items-center gap-2">
-              <HardDrive className="w-5 h-5 text-cyan-400" />
-              <h3 className="font-bold text-sm text-white">Diretório de Gravação</h3>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <HardDrive className="w-5 h-5 text-cyan-400" />
+                <h3 className="font-bold text-sm text-white">Diretório de Salvamento</h3>
+              </div>
+              <button
+                onClick={() => bridge.openFolderInOs(baseOutputDir).catch(() => {})}
+                className="text-[11px] text-cyan-400 hover:underline font-mono"
+                title="Abrir pasta atual no Windows Explorer"
+              >
+                Abrir Pasta
+              </button>
             </div>
-            <p className="text-xs text-slate-400">Pasta base onde serão criadas as sessões de gravação.</p>
+            <p className="text-xs text-slate-400">
+              Pasta raiz onde serão salvos todos os projetos, fotos sincronizadas, vídeos brutos e timelapses renderizados.
+            </p>
 
             <div className="space-y-2">
               <div className="flex items-center gap-2">
@@ -970,25 +1052,46 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
                   type="text"
                   value={baseOutputDir}
                   onChange={(e) => setBaseOutputDir(e.target.value)}
+                  placeholder="Ex: D:\Meus_Timelapses ou ~/PrintPulse_Timelapses"
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
                 />
                 <button
-                  onClick={() => {
-                    const sample = prompt('Informe a nova pasta de destino:', baseOutputDir);
-                    if (sample) setBaseOutputDir(sample);
+                  onClick={async () => {
+                    const picked = await bridge.pickOutputFolder();
+                    if (picked) {
+                      setBaseOutputDir(picked);
+                      ConfigStorage.saveBaseOutputDir(picked);
+                      await bridge.saveAppConfig(cameras, adbConfig, picked);
+                      setSaveFeedback(`Nova pasta de salvamento definida: ${picked}`);
+                      setTimeout(() => setSaveFeedback(null), 4000);
+                    }
                   }}
-                  className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl border border-slate-700 transition-colors"
-                  title="Selecionar Pasta"
+                  className="px-3 py-2 bg-cyan-950 hover:bg-cyan-900 text-cyan-300 rounded-xl border border-cyan-800 transition-colors flex items-center gap-1.5 text-xs font-medium shrink-0"
+                  title="Escolher pasta no computador"
                 >
-                  <FolderOpen className="w-4 h-4" />
+                  <FolderOpen className="w-4 h-4 text-cyan-400" />
+                  <span>Escolher...</span>
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="text-[10px] text-slate-500 font-mono truncate">
+                  Dica: Digite o caminho ou clique em Escolher...
+                </span>
+                <button
+                  onClick={handleManualSave}
+                  className="px-2.5 py-1 bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 border border-emerald-800 rounded-lg text-[11px] font-medium transition-colors shrink-0"
+                >
+                  Aplicar Pasta
                 </button>
               </div>
 
               <div className="bg-slate-950 p-3 rounded-xl border border-slate-800/80 font-mono text-[11px] text-slate-400 space-y-0.5">
                 <div className="text-cyan-300">/sessao_YYYY-MM-DD_HH-mm-ss/</div>
-                <div className="pl-3">├── videos_brutos/ (arquivos .mp4)</div>
+                <div className="pl-3">├── videos_brutos/ (arquivos .mp4 contínuos e brutos)</div>
                 <div className="pl-3">├── fotos_celular/ (Open Camera via ADB)</div>
-                <div className="pl-3">└── fotos_[nome_da_camera]/ (snapshots)</div>
+                <div className="pl-3">├── fotos_[nome_da_camera]/ (snapshots)</div>
+                <div className="pl-3">└── timelapse_*.mp4 (todas as renders mantidas)</div>
               </div>
             </div>
           </div>
@@ -1214,6 +1317,48 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
                   placeholder="/stream1"
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-mono mt-1"
                 />
+              </div>
+
+              <div>
+                <label className="text-slate-400 block mb-1">Protocolo de Transporte RTSP</label>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setNewIpTransport('tcp')}
+                    className={`py-1.5 px-2 rounded-lg border text-center transition-all ${
+                      newIpTransport === 'tcp'
+                        ? 'bg-cyan-950/80 border-cyan-500 text-cyan-300 font-bold'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    TCP (Padrão)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewIpTransport('udp')}
+                    className={`py-1.5 px-2 rounded-lg border text-center transition-all ${
+                      newIpTransport === 'udp'
+                        ? 'bg-cyan-950/80 border-cyan-500 text-cyan-300 font-bold'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    UDP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewIpTransport('auto')}
+                    className={`py-1.5 px-2 rounded-lg border text-center transition-all ${
+                      newIpTransport === 'auto'
+                        ? 'bg-cyan-950/80 border-cyan-500 text-cyan-300 font-bold'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Auto (TCP/UDP)
+                  </button>
+                </div>
+                <p className="text-[10px] text-slate-500 mt-1">
+                  TCP é o mais estável. Se a sua câmera (ou Bambu/VLC) usar UDP, selecione UDP.
+                </p>
               </div>
 
               <div className="pt-2 flex justify-end gap-2">

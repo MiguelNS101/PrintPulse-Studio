@@ -18,6 +18,7 @@ import {
   PrinterConfig,
   PrinterTelemetry,
   CloudConfig,
+  AdbPhotoEvent,
 } from './types';
 import { TauriBridge } from './services/tauriBridge';
 import { ConfigStorage } from './services/storage';
@@ -85,6 +86,9 @@ export default function App() {
   // Estado da Sessão Ativa
   const [session, setSession] = useState<SessionMetadata | null>(null);
 
+  // Histórico de Fotos Capturadas (compartilhado entre LiveMonitoring e Estúdio)
+  const [capturedPhotos, setCapturedPhotos] = useState<AdbPhotoEvent[]>([]);
+
   // Modo Economia de Bateria / Energia (Eco Saver)
   const [powerSaving, setPowerSaving] = useState<boolean>(false);
 
@@ -106,8 +110,15 @@ export default function App() {
             ConfigStorage.saveCameras(diskConfig.cameras);
           }
           if (diskConfig.adbConfig) {
+            const diskAdb = diskConfig.adbConfig;
             setAdbConfig((prev) => {
-              const merged = { ...prev, ...diskConfig.adbConfig, isConnected: false };
+              const savedIp = ConfigStorage.getLastAdbIp();
+              const merged = {
+                ...prev,
+                ...diskAdb,
+                wifiAddress: diskAdb.wifiAddress?.trim() || prev.wifiAddress || savedIp || '',
+                isConnected: false,
+              };
               ConfigStorage.saveAdbConfig(merged);
               return merged;
             });
@@ -124,6 +135,25 @@ export default function App() {
     return () => {
       isMounted = false;
     };
+  }, []);
+
+  // Sincroniza fotos recebidas do celular e câmeras com a sessão e galeria
+  useEffect(() => {
+    const unsub = bridge.subscribePhotos((photo) => {
+      setCapturedPhotos((prev) => {
+        if (prev.some((p) => p.filename === photo.filename)) return prev;
+        return [photo, ...prev];
+      });
+
+      setSession((prev) => {
+        if (!prev || !prev.isActive) return prev;
+        return {
+          ...prev,
+          totalSnapshots: Math.max(prev.totalSnapshots, photo.snapshotIndex),
+        };
+      });
+    });
+    return unsub;
   }, []);
 
   // Salvamento automático contínuo de Câmeras e ADB
@@ -179,7 +209,10 @@ export default function App() {
     if (!session?.isActive) return;
     const currentLayer = printerTelemetry ? printerTelemetry.currentLayer + 1 : (session.totalSnapshots + 1);
 
-    await bridge.triggerManualSnapshot(cameras, currentLayer);
+    const photo = await bridge.triggerManualSnapshot(cameras, currentLayer);
+    if (photo && photo.previewUrl) {
+      setCapturedPhotos((prev) => [photo, ...prev.filter((p) => p.filename !== photo.filename)]);
+    }
 
     setSession((prev) => (prev ? { ...prev, totalSnapshots: prev.totalSnapshots + 1 } : null));
 
@@ -254,6 +287,7 @@ export default function App() {
         {activeTab === 'live' && (
           <LiveMonitoringTab
             cameras={cameras}
+            adbConfig={adbConfig}
             session={session}
             onStartSession={handleStartSession}
             onStopSession={handleStopSession}
@@ -270,6 +304,10 @@ export default function App() {
             cloudConfig={cloudConfig}
             session={session}
             onOpenDocsModal={() => setShowDocsModal(true)}
+            capturedPhotos={capturedPhotos}
+            onSelectSession={(newSession) => setSession(newSession)}
+            baseOutputDir={baseOutputDir}
+            setBaseOutputDir={setBaseOutputDir}
           />
         )}
       </main>

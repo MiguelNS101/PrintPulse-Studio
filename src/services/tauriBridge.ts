@@ -8,6 +8,9 @@ import {
   CloudConfig,
   LogEvent,
   AdbPhotoEvent,
+  SessionPhotoItem,
+  VideoIntegrityResult,
+  ProjectItem,
 } from '../types';
 
 // Detecta se a aplicação está rodando dentro do shell nativo Tauri v2
@@ -89,6 +92,35 @@ async function listenTauri<T>(
   return () => {};
 }
 
+// Converte caminho de arquivo local do sistema operacional em URL utilizável pelo WebView nativo do Tauri v2
+export function convertLocalFileSrc(filePath?: string | null): string {
+  if (!filePath) return '';
+  if (
+    filePath.startsWith('data:') ||
+    filePath.startsWith('blob:') ||
+    filePath.startsWith('http://') ||
+    filePath.startsWith('https://')
+  ) {
+    return filePath;
+  }
+  const win = typeof window !== 'undefined' ? (window as any) : {};
+  if (win.__TAURI_INTERNALS__?.convertFileSrc) {
+    try {
+      return win.__TAURI_INTERNALS__.convertFileSrc(filePath, 'asset');
+    } catch (e) {
+      console.warn('Erro convertFileSrc via internals:', e);
+    }
+  }
+  if (win.__TAURI__?.core?.convertFileSrc) {
+    try {
+      return win.__TAURI__.core.convertFileSrc(filePath);
+    } catch (e) {
+      console.warn('Erro convertFileSrc via core:', e);
+    }
+  }
+  return filePath;
+}
+
 export class TauriBridge {
   private static instance: TauriBridge;
   private logs: LogEvent[] = [];
@@ -135,8 +167,54 @@ export class TauriBridge {
 
   public subscribePhotos(callback: (photo: AdbPhotoEvent) => void) {
     this.photoListeners.push(callback);
+
+    let unlistenAdb: (() => void) | null = null;
+    let unlistenCamera: (() => void) | null = null;
+
+    if (isTauriEnvironment()) {
+      listenTauri<AdbPhotoEvent>('adb-new-photo', (payload) => {
+        if (payload) {
+          const normalized: AdbPhotoEvent = {
+            filename: payload.filename,
+            localPath: payload.localPath || (payload as any).local_path || '',
+            timestamp: payload.timestamp || new Date().toLocaleTimeString('pt-BR'),
+            snapshotIndex: payload.snapshotIndex ?? (payload as any).snapshot_index ?? 0,
+            sizeBytes: payload.sizeBytes ?? (payload as any).size_bytes ?? 0,
+            previewUrl: payload.previewUrl || (payload as any).preview_url,
+            cameraId: 'celular_adb',
+            cameraName: 'Celular Android (ADB)',
+          };
+          this.addLog('success', 'adb', `📸 Nova foto recebida do celular: ${normalized.filename}`);
+          callback(normalized);
+        }
+      }).then((unlisten) => {
+        unlistenAdb = unlisten;
+      });
+
+      listenTauri<any>('camera-new-photo', (payload) => {
+        if (payload) {
+          const normalized: AdbPhotoEvent = {
+            filename: payload.filename,
+            localPath: payload.localPath || payload.local_path || '',
+            timestamp: payload.timestamp || new Date().toLocaleTimeString('pt-BR'),
+            snapshotIndex: payload.snapshotIndex ?? payload.snapshot_index ?? 0,
+            sizeBytes: payload.sizeBytes ?? payload.size_bytes ?? 0,
+            previewUrl: payload.previewUrl || payload.preview_url,
+            cameraId: payload.cameraId || payload.camera_id || 'external_camera',
+            cameraName: payload.cameraName || payload.camera_name || 'Câmera Externa',
+          };
+          this.addLog('success', 'camera', `📸 Foto sincronizada [${normalized.cameraName}]: ${normalized.filename}`);
+          callback(normalized);
+        }
+      }).then((unlisten) => {
+        unlistenCamera = unlisten;
+      });
+    }
+
     return () => {
       this.photoListeners = this.photoListeners.filter((cb) => cb !== callback);
+      if (unlistenAdb) unlistenAdb();
+      if (unlistenCamera) unlistenCamera();
     };
   }
 
@@ -371,6 +449,111 @@ export class TauriBridge {
     throw new Error(errorMsg);
   }
 
+  // Ativar modo Wi-Fi (adb tcpip 5555) via USB
+  public async enableAdbTcpip(port: number = 5555): Promise<string> {
+    this.addLog('info', 'adb', `Ativando modo ADB Wi-Fi na porta ${port}...`);
+    if (isTauriEnvironment()) {
+      try {
+        const res = await invokeTauri<string>('enable_adb_tcpip', { port });
+        this.addLog('success', 'adb', res);
+        return res;
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        this.addLog('error', 'adb', `Falha ao ativar ADB Wi-Fi: ${msg}`);
+        throw new Error(msg);
+      }
+    }
+    const msg = `Modo Wi-Fi ativado na porta ${port} (simulação). No Tauri nativo, o comando 'adb tcpip ${port}' é disparado no aparelho.`;
+    this.addLog('success', 'adb', msg);
+    return msg;
+  }
+
+  // Disparar obturador do celular via ADB
+  public async triggerAdbShutter(): Promise<string> {
+    this.addLog('info', 'adb', 'Enviando comando de disparo de obturador para o celular via ADB...');
+    if (isTauriEnvironment()) {
+      try {
+        const res = await invokeTauri<string>('trigger_adb_shutter');
+        this.addLog('success', 'adb', res);
+        return res;
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        this.addLog('error', 'adb', `Erro no disparo do celular: ${msg}`);
+        throw new Error(msg);
+      }
+    }
+    return 'Comando de disparo simulado';
+  }
+
+  // Testar disparo e captura imediata de foto via ADB
+  public async testAdbPhotoCapture(remotePath?: string): Promise<AdbPhotoEvent> {
+    this.addLog('info', 'adb', 'Testando disparo e sincronização de foto do celular...');
+    if (isTauriEnvironment()) {
+      try {
+        const photo = await invokeTauri<AdbPhotoEvent>('test_adb_photo_capture', {
+          remotePath: remotePath || null,
+          remote_path: remotePath || null,
+        });
+        const normalized: AdbPhotoEvent = {
+          filename: photo.filename,
+          localPath: photo.localPath || (photo as any).local_path || '',
+          timestamp: photo.timestamp || new Date().toLocaleTimeString('pt-BR'),
+          snapshotIndex: photo.snapshotIndex ?? (photo as any).snapshot_index ?? 1,
+          sizeBytes: photo.sizeBytes ?? (photo as any).size_bytes ?? 0,
+          previewUrl: photo.previewUrl || (photo as any).preview_url,
+          cameraId: 'celular_adb',
+          cameraName: 'Celular Android (ADB)',
+        };
+        this.addLog('success', 'adb', `Foto teste capturada com sucesso: ${normalized.filename}`);
+        return normalized;
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        this.addLog('error', 'adb', `Falha no teste de captura ADB: ${msg}`);
+        throw new Error(msg);
+      }
+    }
+
+    const mockPhoto: AdbPhotoEvent = {
+      filename: `celular_teste_${Date.now()}.jpg`,
+      localPath: `/simulated/fotos_celular/celular_teste_${Date.now()}.jpg`,
+      timestamp: new Date().toLocaleTimeString('pt-BR'),
+      snapshotIndex: 1,
+      sizeBytes: 1024 * 350,
+      previewUrl: 'https://images.unsplash.com/photo-1581092335397-9583fe92d232?w=800&auto=format&fit=crop&q=80',
+    };
+    this.emitNewPhoto(mockPhoto);
+    return mockPhoto;
+  }
+
+  // Iniciar monitoramento contínuo inteligente de fotos do celular via ADB
+  public async startAdbMonitoring(): Promise<string> {
+    if (isTauriEnvironment()) {
+      try {
+        const res = await invokeTauri<string>('start_adb_monitoring');
+        this.addLog('info', 'adb', `Detector de fotos ADB ativo: monitorando /sdcard/DCIM/Camera e OpenCamera em tempo real.`);
+        return res;
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        this.addLog('warn', 'adb', `Aviso ao iniciar monitoramento ADB: ${msg}`);
+        return msg;
+      }
+    }
+    return 'Monitoramento ADB simulado ativo.';
+  }
+
+  // Pausar monitoramento contínuo de fotos via ADB
+  public async stopAdbMonitoring(): Promise<string> {
+    if (isTauriEnvironment()) {
+      try {
+        const res = await invokeTauri<string>('stop_adb_monitoring');
+        return res;
+      } catch (err: any) {
+        return err?.message || String(err);
+      }
+    }
+    return 'Monitoramento ADB desativado.';
+  }
+
   // Iniciar Sessão de Gravação
   public async startSession(
     cameras: CameraConfig[],
@@ -385,12 +568,29 @@ export class TauriBridge {
 
     if (isTauriEnvironment()) {
       try {
+        // Serializa com formato padrão camelCase único (sem chaves duplicadas)
+        const payloadCameras = cameras.map((c) => ({
+          id: c.id,
+          name: c.name,
+          cameraType: c.cameraType,
+          source: c.source,
+          ip: c.ip || null,
+          port: c.port ? Number(c.port) : null,
+          username: c.username || null,
+          password: c.password || null,
+          streamPath: c.streamPath || null,
+          resolution: c.resolution || null,
+          fps: c.fps ? Number(c.fps) : null,
+          recordContinuousVideo: !!c.recordContinuousVideo,
+          captureTimelapsePhoto: !!c.captureTimelapsePhoto,
+          liveViewOnly: !!c.liveViewOnly,
+          enabled: !!c.enabled,
+        }));
+
         const sessionMeta = await invokeTauri<SessionMetadata>('start_session', {
-          cameras,
+          cameras: payloadCameras,
           baseDir: baseDir || null,
-          base_dir: baseDir || null,
-          powerSaving,
-          power_saving: powerSaving,
+          powerSaving: !!powerSaving,
         });
         this.addLog('success', 'session', `Sessão iniciada no disco nativo: ${sessionMeta.sessionId}`);
         return sessionMeta;
@@ -461,14 +661,6 @@ export class TauriBridge {
 
     let previewUrl: string | undefined = undefined;
 
-    if (isTauriEnvironment()) {
-      try {
-        await invokeTauri<number>('trigger_manual_snapshot', { cameras });
-      } catch (e: any) {
-        this.addLog('warn', 'session', `Aviso ao acionar disparo nativo: ${e.message || e}`);
-      }
-    }
-
     if (realVideoElement && realVideoElement.videoWidth > 0) {
       try {
         const canvas = document.createElement('canvas');
@@ -484,19 +676,75 @@ export class TauriBridge {
       }
     }
 
+    if (isTauriEnvironment()) {
+      try {
+        const payloadCameras = cameras.map((c) => ({
+          id: c.id,
+          name: c.name,
+          cameraType: c.cameraType === 'usb' ? 'usb' : 'rtsp',
+          source: c.source || '',
+          ip: c.ip || null,
+          port: c.port ? Number(c.port) : null,
+          username: c.username || null,
+          password: c.password || null,
+          streamPath: c.streamPath || null,
+          resolution: c.resolution || null,
+          fps: c.fps ? Number(c.fps) : null,
+          recordContinuousVideo: !!c.recordContinuousVideo,
+          captureTimelapsePhoto: !!c.captureTimelapsePhoto,
+          liveViewOnly: !!c.liveViewOnly,
+          enabled: !!c.enabled,
+        }));
+        const idx = await invokeTauri<number>('trigger_manual_snapshot', { cameras: payloadCameras });
+        return {
+          filename: `celular_frame_${String(idx).padStart(5, '0')}.jpg`,
+          localPath: `/fotos_celular/celular_frame_${String(idx).padStart(5, '0')}.jpg`,
+          timestamp,
+          snapshotIndex: idx,
+          sizeBytes: 0,
+          cameraId: 'celular_adb',
+          cameraName: 'Celular Android (ADB)',
+        };
+      } catch (e: any) {
+        this.addLog('warn', 'session', `Aviso ao acionar disparo nativo: ${e.message || e}`);
+      }
+    }
+
     this.addLog('info', 'adb', `[DISPARO CAMADA #${layerIndex}] Disparo registrado: ${filename}`);
 
-    const photoEvent: AdbPhotoEvent = {
+    const phonePhoto: AdbPhotoEvent = {
       filename,
       localPath: `/fotos_celular/${filename}`,
       timestamp,
       snapshotIndex: layerIndex,
-      sizeBytes: previewUrl ? previewUrl.length : 0,
-      previewUrl,
+      sizeBytes: previewUrl ? previewUrl.length : 1024 * 350,
+      previewUrl: previewUrl || 'https://images.unsplash.com/photo-1581092160607-ee22621dd758?w=800&auto=format&fit=crop&q=80',
+      cameraId: 'celular_adb',
+      cameraName: 'Celular Android (ADB)',
     };
+    this.emitNewPhoto(phonePhoto);
 
-    this.emitNewPhoto(photoEvent);
-    return photoEvent;
+    // No modo web preview (sem Tauri), simula fotos nas outras câmeras
+    const otherActiveCams = cameras.filter((c) => c.enabled && !c.liveViewOnly);
+    for (const cam of otherActiveCams) {
+      const camFilename = `${cam.id}_frame_${String(layerIndex).padStart(5, '0')}_${Date.now()}.jpg`;
+      const camPhoto: AdbPhotoEvent = {
+        filename: camFilename,
+        localPath: `/fotos_${cam.id}/${camFilename}`,
+        timestamp,
+        snapshotIndex: layerIndex,
+        sizeBytes: 1024 * 450,
+        previewUrl: cam.cameraType === 'usb'
+          ? 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=800&auto=format&fit=crop&q=80'
+          : 'https://images.unsplash.com/photo-1581092335397-9583fe92d232?w=800&auto=format&fit=crop&q=80',
+        cameraId: cam.id,
+        cameraName: cam.name,
+      };
+      this.emitNewPhoto(camPhoto);
+      this.addLog('info', 'camera', `[DISPARO SIMULTÂNEO] Câmera '${cam.name}' sincronizou frame #${layerIndex}`);
+    }
+
+    return phonePhoto;
   }
 
   // Consultar telemetria de impressora 3D
@@ -540,29 +788,234 @@ export class TauriBridge {
     return true;
   }
 
-  // Renderizar timelapse
-  public async renderTimelapse(settings: ExportSettings, session: SessionMetadata): Promise<string> {
-    this.addLog('info', 'ffmpeg', `Iniciando renderização de timelapse em ${settings.resolution} a ${settings.fps} FPS...`);
+  // Renderizar timelapse com FFmpeg
+  public async renderTimelapse(
+    settings: ExportSettings,
+    session: SessionMetadata,
+    selectedCameraFolders?: string[]
+  ): Promise<string> {
+    const foldersToUse = selectedCameraFolders && selectedCameraFolders.length > 0
+      ? selectedCameraFolders
+      : ['fotos_celular'];
+
+    this.addLog(
+      'info',
+      'ffmpeg',
+      `Iniciando renderização de timelapse em ${settings.resolution} a ${settings.fps} FPS [Câmeras: ${foldersToUse.join(', ')}]...`
+    );
+    const baseFileName = `timelapse_${session.sessionId}_${settings.layout || 'individual'}_${settings.resolution || '1080p'}.mp4`;
+
     if (isTauriEnvironment()) {
       return await invokeTauri<string>('render_timelapse', {
         req: {
-          session_id: session.sessionId,
           session_path: session.sessionPath,
-          framerate: settings.fps,
-          resolution: settings.resolution,
-          composition_mode: settings.layout,
-          video_codec: settings.codec,
-          brightness: settings.filters.brightness,
-          contrast: settings.filters.contrast,
-          saturation: settings.filters.saturation,
-          sharpen: settings.filters.sharpen,
-          custom_watermark_text: settings.filters.watermarkText,
-          inject_telemetry: settings.filters.includeTelemetryInWatermark,
-          output_filename: `timelapse_${session.sessionId}.mp4`,
+          camera_folders: foldersToUse,
+          output_filename: baseFileName,
+          layout: settings.layout || 'individual',
+          fps: settings.fps || 30,
+          codec: settings.codec || 'libx264',
+          crf: settings.crf || 20,
+          resolution: settings.resolution || '1080p',
+          target_duration_sec: settings.durationMode === 'target_duration' ? (settings.targetDurationSeconds || null) : null,
+          filters: {
+            brightness: (settings.filters?.brightness || 0) / 100,
+            contrast: (settings.filters?.contrast || 100) / 100,
+            saturation: (settings.filters?.saturation || 100) / 100,
+            sharpen: !!settings.filters?.sharpen,
+            watermark_text: settings.filters?.watermarkText || null,
+            watermark_position: settings.filters?.watermarkPosition || 'bottom_right',
+            watermark_opacity: (settings.filters?.watermarkOpacity || 85) / 100,
+            trim_start_sec: settings.filters?.trimStartSec || null,
+            trim_end_sec: settings.filters?.trimEndSec || null,
+          },
         },
       });
     }
-    throw new Error('A renderização FFmpeg requer o executável nativo do PrintPulse Studio.');
+    return baseFileName;
+  }
+
+  // Listar fotos da sessão no disco nativo
+  public async listSessionPhotos(sessionPath: string): Promise<SessionPhotoItem[]> {
+    if (isTauriEnvironment() && sessionPath) {
+      try {
+        const photos = await invokeTauri<SessionPhotoItem[]>('list_session_photos', { sessionPath });
+        return photos || [];
+      } catch (err: any) {
+        console.warn('Falha ao listar fotos da sessão no Tauri:', err);
+      }
+    }
+    return [];
+  }
+
+  // Carregar imagem local como Data URL base64 sob demanda
+  public async getPhotoDataUrl(filePath: string): Promise<string | null> {
+    if (isTauriEnvironment() && filePath) {
+      try {
+        return await invokeTauri<string>('get_photo_data_url', { filePath });
+      } catch (err) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  // Carregar vídeo MP4 do disco local como Blob URL em memória (sem manter lock no arquivo físico)
+  public async getVideoBlobUrl(filePath: string): Promise<string | null> {
+    if (!filePath) return null;
+    if (
+      filePath.startsWith('blob:') ||
+      filePath.startsWith('http://') ||
+      filePath.startsWith('https://')
+    ) {
+      return filePath;
+    }
+    if (isTauriEnvironment()) {
+      try {
+        const dataUrl = await invokeTauri<string>('get_video_data_url', { filePath });
+        if (dataUrl && dataUrl.startsWith('data:')) {
+          const commaIdx = dataUrl.indexOf(',');
+          if (commaIdx !== -1) {
+            const base64Part = dataUrl.substring(commaIdx + 1);
+            const binaryStr = atob(base64Part);
+            const len = binaryStr.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+              bytes[i] = binaryStr.charCodeAt(i);
+            }
+            const blob = new Blob([bytes], { type: 'video/mp4' });
+            return URL.createObjectURL(blob);
+          }
+        }
+      } catch (err) {
+        console.warn('Erro ao carregar vídeo via get_video_data_url:', err);
+      }
+    }
+    return null;
+  }
+
+  // Inspecionar e validar integridade do arquivo de vídeo gerado
+  public async verifyVideoFile(filePath: string): Promise<VideoIntegrityResult> {
+    if (isTauriEnvironment() && filePath) {
+      try {
+        const res = await invokeTauri<VideoIntegrityResult>('verify_video_file', { filePath });
+        return res;
+      } catch (err: any) {
+        return {
+          isValid: false,
+          durationSec: 0,
+          width: 0,
+          height: 0,
+          codec: 'unknown',
+          sizeBytes: 0,
+          hasMoovAtom: false,
+          errorMessage: err?.message || String(err),
+        };
+      }
+    }
+    // No browser de preview, retorna resultado de simulação
+    return {
+      isValid: true,
+      durationSec: 15.0,
+      width: 1920,
+      height: 1080,
+      codec: 'h264',
+      sizeBytes: 1024 * 1024 * 8,
+      hasMoovAtom: true,
+    };
+  }
+
+  // Reparar vídeo MP4 corrompido ou sem fechamento
+  public async repairVideoFile(filePath: string): Promise<string> {
+    if (isTauriEnvironment() && filePath) {
+      try {
+        const repaired = await invokeTauri<string>('repair_video_file', { filePath });
+        this.addLog('success', 'ffmpeg', `Vídeo reparado com sucesso com +faststart: ${repaired}`);
+        return repaired;
+      } catch (err: any) {
+        this.addLog('error', 'ffmpeg', `Falha ao reparar vídeo: ${err?.message || err}`);
+        throw err;
+      }
+    }
+    return filePath;
+  }
+
+  // Listar projetos / sessões gravadas no disco
+  public async listProjects(): Promise<ProjectItem[]> {
+    if (isTauriEnvironment()) {
+      try {
+        const list = await invokeTauri<ProjectItem[]>('list_projects');
+        return list || [];
+      } catch (e) {
+        console.warn('Erro ao listar projetos do Tauri:', e);
+      }
+    }
+    const saved = localStorage.getItem('printpulse_mock_projects');
+    if (saved) {
+      try {
+        return JSON.parse(saved);
+      } catch {}
+    }
+    return [
+      {
+        id: 'sessao_2026-10-17_14-30-00',
+        name: 'Projeto Dragão Articulado (Bambu A1)',
+        path: '~/PrintPulse_Timelapses/sessao_2026-10-17_14-30-00',
+        createdTime: '17/10/2026 14:30',
+        totalPhotos: 240,
+        cameraFolders: ['fotos_celular', 'fotos_cam_bico', 'fotos_cam_frontal'],
+        renderedVideos: ['timelapse_sessao_2026-10-17_14-30-00_1080p.mp4'],
+        sizeBytes: 1024 * 1024 * 450,
+        isActive: false,
+      },
+    ];
+  }
+
+  // Abrir pasta do projeto no explorador do SO (Windows Explorer / Finder)
+  public async openFolderInOs(folderPath: string): Promise<string> {
+    if (isTauriEnvironment() && folderPath) {
+      try {
+        return await invokeTauri<string>('open_folder_in_os', { folderPath });
+      } catch (err: any) {
+        console.warn('Falha ao abrir pasta no SO:', err);
+        throw err;
+      }
+    }
+    this.addLog('info', 'session', `[Explorer] Abrindo diretório: ${folderPath}`);
+    return 'Pasta aberta';
+  }
+
+  // Excluir projeto do disco liberando antes processos/handles abertos
+  public async deleteProject(projectPath: string): Promise<string> {
+    if (isTauriEnvironment() && projectPath) {
+      try {
+        const res = await invokeTauri<string>('delete_project', { projectPath });
+        this.addLog('warn', 'session', `🗑️ Projeto removido do disco: ${projectPath}`);
+        return res;
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        this.addLog('error', 'session', `Erro ao excluir projeto: ${msg}`);
+        throw new Error(msg);
+      }
+    }
+    this.addLog('warn', 'session', `[Simulado] Projeto removido: ${projectPath}`);
+    return 'Projeto removido';
+  }
+
+  // Abrir seletor nativo de pasta de salvamento no Sistema Operacional
+  public async pickOutputFolder(): Promise<string | null> {
+    if (isTauriEnvironment()) {
+      try {
+        const picked = await invokeTauri<string | null>('pick_output_folder');
+        if (picked && picked.trim()) {
+          this.addLog('success', 'session', `📁 Nova pasta base de salvamento selecionada: ${picked}`);
+          return picked.trim();
+        }
+        return null;
+      } catch (err: any) {
+        console.warn('Erro ao abrir seletor de pastas:', err);
+      }
+    }
+    return null;
   }
 
   // Salvar configurações de Câmeras e ADB no disco e backend Rust
@@ -576,27 +1029,27 @@ export class TauriBridge {
         const rustCameras = cameras.map((c) => ({
           id: c.id,
           name: c.name,
-          camera_type: c.cameraType,
+          cameraType: c.cameraType,
           source: c.source,
-          ip: c.ip,
-          port: c.port,
-          username: c.username,
-          password: c.password,
-          stream_path: c.streamPath,
-          resolution: c.resolution,
-          fps: c.fps,
-          record_continuous_video: c.recordContinuousVideo,
-          capture_timelapse_photo: c.captureTimelapsePhoto,
-          live_view_only: c.liveViewOnly,
-          enabled: c.enabled,
+          ip: c.ip || null,
+          port: c.port ? Number(c.port) : null,
+          username: c.username || null,
+          password: c.password || null,
+          streamPath: c.streamPath || null,
+          resolution: c.resolution || null,
+          fps: c.fps ? Number(c.fps) : null,
+          recordContinuousVideo: !!c.recordContinuousVideo,
+          captureTimelapsePhoto: !!c.captureTimelapsePhoto,
+          liveViewOnly: !!c.liveViewOnly,
+          enabled: !!c.enabled,
         }));
 
         const rustAdbConfig = {
           enabled: adbConfig.enabled,
-          connection_mode: adbConfig.connectionMode,
-          wifi_address: adbConfig.wifiAddress,
-          remote_path: adbConfig.remotePath,
-          poll_interval_ms: adbConfig.pollIntervalMs,
+          connectionMode: adbConfig.connectionMode,
+          wifiAddress: adbConfig.wifiAddress,
+          remotePath: adbConfig.remotePath,
+          pollIntervalMs: adbConfig.pollIntervalMs,
         };
 
         const res = await invokeTauri<string>('save_app_config', {
@@ -622,7 +1075,9 @@ export class TauriBridge {
       try {
         const res = await invokeTauri<{
           cameras?: any[];
+          adbConfig?: any;
           adb_config?: any;
+          baseOutputDir?: string;
           base_output_dir?: string;
         }>('load_app_config');
 
@@ -638,35 +1093,37 @@ export class TauriBridge {
           result.cameras = res.cameras.map((c: any) => ({
             id: c.id,
             name: c.name,
-            cameraType: c.camera_type,
+            cameraType: c.cameraType || c.camera_type,
             source: c.source,
             ip: c.ip,
             port: c.port,
             username: c.username,
             password: c.password,
-            streamPath: c.stream_path,
+            streamPath: c.streamPath || c.stream_path,
             resolution: c.resolution || '1920x1080',
             fps: c.fps || 25,
-            recordContinuousVideo: !!c.record_continuous_video,
-            captureTimelapsePhoto: c.capture_timelapse_photo !== false,
-            liveViewOnly: !!c.live_view_only,
+            recordContinuousVideo: !!(c.recordContinuousVideo ?? c.record_continuous_video),
+            captureTimelapsePhoto: (c.captureTimelapsePhoto ?? c.capture_timelapse_photo) !== false,
+            liveViewOnly: !!(c.liveViewOnly ?? c.live_view_only),
             enabled: c.enabled !== false,
             isStreaming: true,
           }));
         }
 
-        if (res.adb_config) {
+        const adb = res.adbConfig || (res as any).adb_config;
+        if (adb) {
           result.adbConfig = {
-            enabled: res.adb_config.enabled !== false,
-            connectionMode: res.adb_config.connection_mode || 'usb',
-            wifiAddress: res.adb_config.wifi_address || '',
-            remotePath: res.adb_config.remote_path || '/sdcard/DCIM/OpenCamera',
-            pollIntervalMs: res.adb_config.poll_interval_ms || 250,
+            enabled: adb.enabled !== false,
+            connectionMode: adb.connectionMode || adb.connection_mode || 'usb',
+            wifiAddress: adb.wifiAddress || adb.wifi_address || '',
+            remotePath: adb.remotePath || adb.remote_path || '/sdcard/DCIM/Camera',
+            pollIntervalMs: adb.pollIntervalMs || adb.poll_interval_ms || 250,
           };
         }
 
-        if (res.base_output_dir) {
-          result.baseOutputDir = res.base_output_dir;
+        const baseDir = res.base_output_dir || (res as any).baseOutputDir;
+        if (baseDir) {
+          result.baseOutputDir = baseDir;
         }
 
         return result;

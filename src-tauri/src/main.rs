@@ -14,10 +14,9 @@ mod state;
 
 use state::AppState;
 use std::sync::Arc;
-use tauri::{Manager, WindowEvent};
+use tauri::WindowEvent;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     // Inicializa logging
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     log::info!("Iniciando PrintPulse Studio Desktop Engine (Tauri v2)...");
@@ -43,17 +42,37 @@ async fn main() {
             commands::grab_rtsp_frame,
             commands::save_app_config,
             commands::load_app_config,
+            commands::enable_adb_tcpip,
+            commands::trigger_adb_shutter,
+            commands::test_adb_photo_capture,
+            commands::start_adb_monitoring,
+            commands::stop_adb_monitoring,
+            commands::list_session_photos,
+            commands::get_photo_data_url,
+            commands::get_video_data_url,
+            commands::verify_video_file,
+            commands::repair_video_file,
+            commands::list_projects,
+            commands::open_folder_in_os,
+            commands::delete_project,
+            commands::pick_output_folder,
         ])
-        // Hook de segurança de Ciclo de Vida: intercepta o fechamento para garantir morte de processos órfãos
+        // Hook de segurança de Ciclo de Vida: encerra todos os processos filhos (FFmpeg/ADB) e fecha o processo principal ao fechar a janela
         .on_window_event(move |_window, event| {
-            if let WindowEvent::Destroyed = event {
-                log::warn!("Janela destruída ou aplicação sendo encerrada. Executando limpeza de processos...");
-                let cleanup_state = lifecycle_state.clone();
-                tauri::async_runtime::block_on(async move {
-                    cleanup_state.terminate_all_subprocesses().await;
-                });
+            match event {
+                WindowEvent::CloseRequested { .. } => {
+                    log::warn!("Fechamento da janela solicitado. Encerrando todos os subprocessos filhos...");
+                    lifecycle_state.shutdown_all_on_exit();
+                }
+                WindowEvent::Destroyed => {
+                    log::warn!("Janela destruída. Finalizando árvore de processos e encerrando aplicação...");
+                    lifecycle_state.shutdown_all_on_exit();
+                    std::process::exit(0);
+                }
+                _ => {}
             }
         })
         .run(tauri::generate_context!())
         .expect("Erro fatal ao inicializar o runtime do Tauri");
 }
+

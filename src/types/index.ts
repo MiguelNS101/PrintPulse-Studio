@@ -145,6 +145,40 @@ export interface AdbPhotoEvent {
   snapshotIndex: number;
   sizeBytes: number;
   previewUrl?: string;
+  cameraId?: string;
+  cameraName?: string;
+}
+
+export interface CameraPhotoEvent {
+  cameraId: string;
+  cameraName: string;
+  filename: string;
+  localPath: string;
+  timestamp: string;
+  snapshotIndex: number;
+  sizeBytes: number;
+  previewUrl?: string;
+}
+
+export interface SessionPhotoItem {
+  cameraId: string;
+  filename: string;
+  fullPath: string;
+  sizeBytes: number;
+  modifiedTimestamp: number;
+  previewUrl?: string;
+  isValid: boolean;
+}
+
+export interface VideoIntegrityResult {
+  isValid: boolean;
+  durationSec: number;
+  width: number;
+  height: number;
+  codec: string;
+  sizeBytes: number;
+  hasMoovAtom: boolean;
+  errorMessage?: string;
 }
 
 export interface ScrubberFrame {
@@ -158,3 +192,18 @@ export interface ScrubberFrame {
     camera_superior: string;
   };
 }
+
+export interface ProjectItem {
+  id: string;
+  name: string;
+  path: string;
+  createdTime: string;
+  totalPhotos: number;
+  cameraFolders: string[];
+  renderedVideos: string[];
+  sizeBytes: number;
+  isActive: boolean;
+}
+
+export type TransmissionAngle = 'all' | 'celular_adb' | string;
+

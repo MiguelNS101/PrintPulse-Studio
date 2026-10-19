@@ -13,38 +13,63 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum CameraType {
+    #[serde(alias = "rtsp", alias = "Rtsp", alias = "RTSP")]
     Rtsp,
+    #[serde(alias = "usb", alias = "Usb", alias = "USB")]
     Usb,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CameraConfig {
     pub id: String,
     pub name: String,
+    #[serde(alias = "camera_type", alias = "cameraType")]
     pub camera_type: CameraType,
-    /// URL RTSP (para câmeras IP como Tapo C113) ou Identificador do Dispositivo (/dev/video0 ou DirectShow Name)
+    /// URL RTSP (para câmeras IP como Tapo C113 ou Bambu Lab) ou Identificador do Dispositivo (/dev/video0 ou DirectShow Name)
     pub source: String,
+    #[serde(default)]
     pub ip: Option<String>,
+    #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
     pub username: Option<String>,
+    #[serde(default)]
     pub password: Option<String>,
+    #[serde(default, alias = "stream_path", alias = "streamPath")]
     pub stream_path: Option<String>,
+    #[serde(default)]
     pub resolution: Option<String>,
+    #[serde(default)]
     pub fps: Option<u32>,
     /// Flags seletivas (Anti-lotar disco)
+    #[serde(default, alias = "record_continuous_video", alias = "recordContinuousVideo")]
     pub record_continuous_video: bool,
+    #[serde(default, alias = "capture_timelapse_photo", alias = "captureTimelapsePhoto")]
     pub capture_timelapse_photo: bool,
+    #[serde(default, alias = "live_view_only", alias = "liveViewOnly")]
     pub live_view_only: bool,
+    #[serde(default)]
     pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AdbConfig {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(alias = "connection_mode")]
     pub connection_mode: String, // "usb" ou "wifi"
+    #[serde(alias = "wifi_address")]
     pub wifi_address: String,    // "192.168.1.150:5555"
+    #[serde(alias = "remote_path")]
     pub remote_path: String,     // "/sdcard/DCIM/OpenCamera"
+    #[serde(default = "default_poll_interval", alias = "poll_interval_ms")]
     pub poll_interval_ms: u64,   // Padrão 250ms
+}
+
+fn default_poll_interval() -> u64 {
+    250
 }
 
 impl Default for AdbConfig {
@@ -60,12 +85,19 @@ impl Default for AdbConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionMetadata {
+    #[serde(alias = "session_id")]
     pub session_id: String,
+    #[serde(alias = "start_time")]
     pub start_time: String,
+    #[serde(alias = "session_path")]
     pub session_path: String,
+    #[serde(alias = "total_snapshots")]
     pub total_snapshots: u32,
+    #[serde(alias = "is_active")]
     pub is_active: bool,
+    #[serde(alias = "cameras_recorded")]
     pub cameras_recorded: Vec<String>,
 }
 
@@ -89,6 +121,8 @@ pub struct AppState {
     pub processes: Mutex<ActiveProcesses>,
     pub snapshot_counter: Arc<std::sync::atomic::AtomicU32>,
     pub shutdown_tx: broadcast::Sender<()>,
+    pub seen_adb_photos: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    pub adb_active_serial: RwLock<Option<String>>,
 }
 
 impl AppState {
@@ -112,34 +146,74 @@ impl AppState {
             }),
             snapshot_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             shutdown_tx,
+            seen_adb_photos: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+            adb_active_serial: RwLock::new(None),
         }
     }
 
-    /// Limpa e mata todos os subprocessos filhos com garantia
+    /// Limpa e encerra os subprocessos de gravação da sessão com garantia de integridade MP4 e liberação de handles
     pub async fn terminate_all_subprocesses(&self) {
-        log::warn!("Iniciando encerramento forçado de todos os subprocessos filhos...");
+        log::warn!("Iniciando encerramento gracioso dos processos de gravação da sessão...");
         
         // Desativa a flag de sessão e o loop ADB
         self.is_session_active.store(false, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(());
 
+        // Fecha os canais de envio de frames para que o stdin do FFmpeg de gravação receba EOF e grave o moov atom
+        crate::camera::CameraManager::clear_video_writers().await;
+
         let mut procs = self.processes.lock().await;
         procs.adb_task_running.store(false, Ordering::SeqCst);
 
         for (cam_id, mut child) in procs.continuous_video_processes.drain() {
-            log::info!("Enviando sinal de encerramento para FFmpeg de gravação da câmera {}", cam_id);
-            if let Err(e) = child.kill().await {
-                log::error!("Erro ao matar FFmpeg para câmera {}: {}", cam_id, e);
+            let pid = child.id();
+            log::info!("Aguardando finalização do MP4 de gravação contínua da câmera {} (PID {:?})", cam_id, pid);
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.flush().await;
+                drop(stdin);
+            }
+            // Aguarda até 1500ms para FFmpeg finalizar os metadados do container MP4 (moov atom)
+            let wait_res = tokio::time::timeout(std::time::Duration::from_millis(1500), child.wait()).await;
+            if wait_res.is_err() {
+                log::warn!("Processo FFmpeg da câmera {} não finalizou a tempo; aplicando kill()", cam_id);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if let Some(p) = pid {
+                    crate::process_utils::kill_pid_tree_sync(p);
+                }
+            }
+            crate::process_utils::unregister_child_pid(pid);
+        }
+
+        log::info!("Processos de gravação da sessão encerrados e arquivos liberados com sucesso.");
+    }
+
+    /// Encerramento imediato e síncrono de todos os subprocessos ao fechar o aplicativo (nunca entra em deadlock)
+    pub fn shutdown_all_on_exit(&self) {
+        self.is_session_active.store(false, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(());
+
+        if let Ok(mut procs) = self.processes.try_lock() {
+            procs.adb_task_running.store(false, Ordering::SeqCst);
+
+            for (_, mut child) in procs.continuous_video_processes.drain() {
+                let pid = child.id();
+                let _ = child.start_kill();
+                if let Some(p) = pid {
+                    crate::process_utils::kill_pid_tree_sync(p);
+                }
+            }
+
+            for (_, mut child) in procs.preview_processes.drain() {
+                let pid = child.id();
+                let _ = child.start_kill();
+                if let Some(p) = pid {
+                    crate::process_utils::kill_pid_tree_sync(p);
+                }
             }
         }
 
-        for (cam_id, mut child) in procs.preview_processes.drain() {
-            log::info!("Enviando sinal de encerramento para FFmpeg de preview da câmera {}", cam_id);
-            if let Err(e) = child.kill().await {
-                log::error!("Erro ao matar FFmpeg de preview para câmera {}: {}", cam_id, e);
-            }
-        }
-
-        log::info!("Todos os subprocessos filhos foram encerrados com sucesso.");
+        crate::process_utils::force_kill_all_registered_pids();
     }
 }

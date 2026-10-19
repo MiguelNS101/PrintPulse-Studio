@@ -1,17 +1,18 @@
 //! Comandos invocáveis pelo Frontend Tauri (#[tauri::command])
 //! Implementa a ponte de comunicação de alta performance entre o frontend e o backend Rust.
 
-use crate::adb::{AdbDeviceInfo, AdbManager};
+use crate::adb::{AdbDeviceInfo, AdbManager, AdbPhotoEvent};
 use crate::camera::{CameraManager, VideoDevice};
 use crate::cloud_storage::{CloudConfig, CloudStorageManager};
 use crate::ffmpeg::{FfmpegManager, TimelapseRenderRequest};
 use crate::printer_api::{PrinterAction, PrinterApiManager, PrinterConfig, PrinterTelemetry};
 use crate::state::{AppState, CameraConfig, SessionMetadata};
+use base64::Engine;
 use chrono::Local;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 use std::sync::Arc;
 
@@ -29,8 +30,95 @@ pub async fn test_rtsp_camera(rtsp_url: String) -> Result<String, String> {
 
 /// Testa conexão com celular Android via ADB (Cabo ou Wi-Fi)
 #[tauri::command]
-pub async fn test_adb_connection(wifi_address: Option<String>) -> Result<AdbDeviceInfo, String> {
-    AdbManager::test_connection(wifi_address.as_deref()).await
+pub async fn test_adb_connection(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    wifi_address: Option<String>,
+) -> Result<AdbDeviceInfo, String> {
+    let dev = AdbManager::test_connection(wifi_address.as_deref()).await?;
+    *state.adb_active_serial.write().await = Some(dev.serial.clone());
+
+    // Se o worker não estiver rodando, inicia automaticamente
+    let procs = state.processes.lock().await;
+    if !procs.adb_task_running.load(Ordering::SeqCst) {
+        procs.adb_task_running.store(true, Ordering::SeqCst);
+        AdbManager::start_polling_worker(app.clone(), (*state).clone());
+    }
+
+    Ok(dev)
+}
+
+/// Ativa o modo Wi-Fi (porta TCP 5555) no celular via cabo USB
+#[tauri::command]
+pub async fn enable_adb_tcpip(port: Option<u16>) -> Result<String, String> {
+    AdbManager::enable_tcpip(port).await
+}
+
+/// Dispara o obturador do aplicativo de câmera no celular via ADB
+#[tauri::command]
+pub async fn trigger_adb_shutter(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let serial = state.adb_active_serial.read().await.clone();
+    AdbManager::trigger_shutter(serial.as_deref()).await
+}
+
+/// Testa captura de foto e download imediato do celular via ADB
+#[tauri::command]
+pub async fn test_adb_photo_capture(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    remote_path: Option<String>,
+) -> Result<AdbPhotoEvent, String> {
+    let serial = state.adb_active_serial.read().await.clone();
+
+    // 1. Envia sinal de disparo para o celular
+    let _ = AdbManager::trigger_shutter(serial.as_deref()).await;
+
+    // 2. Aguarda 1.5s para o celular processar e salvar a imagem
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+    let (target_dir, idx) = match &*state.current_session.read().await {
+        Some(s) if s.is_active => (
+            FfmpegManager::resolve_path(&s.session_path).join("fotos_celular"),
+            state.snapshot_counter.fetch_add(1, Ordering::SeqCst) + 1,
+        ),
+        _ => (
+            state.base_output_dir.read().await.join("fotos_teste_celular"),
+            state.snapshot_counter.fetch_add(1, Ordering::SeqCst) + 1,
+        ),
+    };
+    let _ = fs::create_dir_all(&target_dir);
+
+    let event = AdbManager::pull_latest_photo(&target_dir, remote_path.as_deref(), idx, serial.as_deref()).await?;
+
+    // Registra nos vistos para não puxar duplicado
+    state.seen_adb_photos.lock().await.insert(event.filename.clone());
+
+    // Emite para o frontend
+    let _ = app.emit("adb-new-photo", &event);
+    Ok(event)
+}
+
+/// Inicia o monitoramento inteligente e contínuo de fotos do celular via ADB
+#[tauri::command]
+pub async fn start_adb_monitoring(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let procs = state.processes.lock().await;
+    if procs.adb_task_running.load(Ordering::SeqCst) {
+        return Ok("Monitoramento ADB já está em execução.".into());
+    }
+    procs.adb_task_running.store(true, Ordering::SeqCst);
+    AdbManager::start_polling_worker(app.clone(), (*state).clone());
+    Ok("Monitoramento contínuo de fotos do celular via ADB ativado com sucesso.".into())
+}
+
+/// Pausa o monitoramento de fotos via ADB
+#[tauri::command]
+pub async fn stop_adb_monitoring(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let procs = state.processes.lock().await;
+    procs.adb_task_running.store(false, Ordering::SeqCst);
+    Ok("Monitoramento ADB desativado.".into())
 }
 
 /// Inicia uma Sessão de Gravação Multicâmera e Monitoramento ADB
@@ -40,7 +128,7 @@ pub async fn start_session(
     state: State<'_, Arc<AppState>>,
     cameras: Vec<CameraConfig>,
     base_dir: Option<String>,
-    power_saving: bool,
+    _power_saving: bool,
 ) -> Result<SessionMetadata, String> {
     if state.is_session_active.load(Ordering::SeqCst) {
         return Err("Já existe uma sessão de gravação ativa em andamento.".into());
@@ -50,8 +138,15 @@ pub async fn start_session(
     let session_name = format!("sessao_{}", timestamp);
 
     let base_path = match base_dir {
-        Some(dir) => PathBuf::from(dir),
-        None => state.base_output_dir.read().await.clone(),
+        Some(dir) if !dir.trim().is_empty() && dir.trim() != "~" => {
+            let resolved = FfmpegManager::resolve_path(&dir);
+            *state.base_output_dir.write().await = resolved.clone();
+            resolved
+        }
+        _ => {
+            let current = state.base_output_dir.read().await.to_string_lossy().to_string();
+            FfmpegManager::resolve_path(&current)
+        }
     };
 
     let session_dir = base_path.join(&session_name);
@@ -67,17 +162,40 @@ pub async fn start_session(
     let mut cameras_recorded = Vec::new();
     let mut procs = state.processes.lock().await;
 
-    // Inicia gravação contínua APENAS para câmeras com checkbox marcado
+    // Salva as câmeras configuradas no estado global para que todos os workers tenham acesso
+    {
+        let mut cams_guard = state.cameras.write().await;
+        cams_guard.clear();
+        for cam in &cameras {
+            cams_guard.insert(cam.id.clone(), cam.clone());
+        }
+    }
+
+    // Inicia gravação contínua de vídeo bruto para todas as câmeras habilitadas (exceto se marcadas como apenas Live View)
     for cam in &cameras {
-        if cam.enabled && cam.record_continuous_video && !cam.live_view_only {
+        let is_rtsp = matches!(cam.camera_type, crate::state::CameraType::Rtsp);
+
+        // Garante que o worker RTSP esteja ativo para alimentar tanto o preview quanto a gravação contínua e snapshots
+        if cam.enabled && is_rtsp {
+            let needs_worker = match procs.preview_processes.get_mut(&cam.id) {
+                Some(child) => !matches!(child.try_wait(), Ok(None)),
+                None => true,
+            };
+            if needs_worker {
+                if let Ok(worker_child) = CameraManager::start_rtsp_preview_worker(app.clone(), cam.id.clone(), cam.source.clone()) {
+                    procs.preview_processes.insert(cam.id.clone(), worker_child);
+                }
+            }
+        }
+
+        if cam.enabled && !cam.live_view_only {
             let output_video_file = videos_dir.join(format!("{}.mp4", cam.id));
-            let is_rtsp = matches!(cam.camera_type, crate::state::CameraType::Rtsp);
             
-            match FfmpegManager::start_continuous_recording(&cam.source, is_rtsp, &output_video_file) {
+            match FfmpegManager::start_continuous_recording(&cam.id, &cam.source, is_rtsp, &output_video_file) {
                 Ok(child) => {
                     procs.continuous_video_processes.insert(cam.id.clone(), child);
                     cameras_recorded.push(cam.name.clone());
-                    log::info!("Iniciada gravação contínua (-c:v copy) para câmera: {}", cam.name);
+                    log::info!("Iniciada gravação contínua para câmera: {} em {}", cam.name, output_video_file.display());
                 }
                 Err(e) => {
                     log::error!("Erro ao iniciar FFmpeg para câmera {}: {}", cam.name, e);
@@ -85,8 +203,8 @@ pub async fn start_session(
             }
         }
 
-        // Se a câmera captura fotos para timelapse, cria diretório exclusivo
-        if cam.enabled && cam.capture_timelapse_photo && !cam.live_view_only {
+        // Se a câmera captura fotos para timelapse (ou se não for apenas live view), cria diretório exclusivo
+        if cam.enabled && (cam.capture_timelapse_photo || !cam.live_view_only) {
             let cam_photos_dir = session_dir.join(format!("fotos_{}", cam.id));
             let _ = fs::create_dir_all(&cam_photos_dir);
         }
@@ -95,17 +213,10 @@ pub async fn start_session(
     // Configura e inicia o worker de monitoramento ADB se o celular estiver habilitado
     let adb_conf = state.adb_config.read().await.clone();
     if adb_conf.enabled {
-        procs.adb_task_running.store(true, Ordering::SeqCst);
-        let poll_interval = if power_saving { 1000 } else { adb_conf.poll_interval_ms };
-        
-        AdbManager::start_polling_worker(
-            app.clone(),
-            procs.adb_task_running.clone(),
-            adb_conf.remote_path,
-            fotos_celular_dir,
-            poll_interval,
-            state.snapshot_counter.clone(),
-        );
+        if !procs.adb_task_running.load(Ordering::SeqCst) {
+            procs.adb_task_running.store(true, Ordering::SeqCst);
+            AdbManager::start_polling_worker(app.clone(), (*state).clone());
+        }
     }
 
     state.is_session_active.store(true, Ordering::SeqCst);
@@ -124,7 +235,7 @@ pub async fn start_session(
     Ok(session)
 }
 
-/// Encerra a sessão ativa com segurança e mata todos os subprocessos filhos
+/// Encerra a sessão ativa com segurança e finaliza todos os vídeos brutos no disco
 #[tauri::command]
 pub async fn stop_session(state: State<'_, Arc<AppState>>) -> Result<String, String> {
     if !state.is_session_active.load(Ordering::SeqCst) {
@@ -133,17 +244,50 @@ pub async fn stop_session(state: State<'_, Arc<AppState>>) -> Result<String, Str
 
     state.terminate_all_subprocesses().await;
 
+    let mut session_path_to_finalize: Option<PathBuf> = None;
     if let Some(ref mut session) = *state.current_session.write().await {
         session.is_active = false;
         session.total_snapshots = state.snapshot_counter.load(Ordering::SeqCst);
+        session_path_to_finalize = Some(FfmpegManager::resolve_path(&session.session_path));
     }
 
-    Ok("Sessão finalizada com sucesso. Todos os arquivos foram sincronizados no disco.".into())
+    if let Some(s_dir) = session_path_to_finalize {
+        FfmpegManager::finalize_raw_videos_in_session(&s_dir).await;
+    }
+
+    Ok("Sessão finalizada com sucesso. Todos os vídeos brutos e fotos foram salvos no disco.".into())
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraPhotoEvent {
+    pub camera_id: String,
+    pub camera_name: String,
+    pub filename: String,
+    pub local_path: String,
+    pub timestamp: String,
+    pub snapshot_index: u32,
+    pub size_bytes: u64,
+    pub preview_url: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPhotoItem {
+    pub camera_id: String,
+    pub filename: String,
+    pub full_path: String,
+    pub size_bytes: u64,
+    pub modified_timestamp: u64,
+    pub preview_url: Option<String>,
+    pub is_valid: bool,
 }
 
 /// Disparo Manual de Foto (simulação de camada da impressora ou pulso de teste)
+/// Dispara celular via ADB e todas as câmeras habilitadas em PARALELO SIMULTÂNEO
 #[tauri::command]
 pub async fn trigger_manual_snapshot(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     cameras: Vec<CameraConfig>,
 ) -> Result<u32, String> {
@@ -155,18 +299,82 @@ pub async fn trigger_manual_snapshot(
     let session_guard = state.current_session.read().await;
     
     if let Some(session) = &*session_guard {
-        let session_dir = PathBuf::from(&session.session_path);
+        let session_dir = FfmpegManager::resolve_path(&session.session_path);
         let timestamp_str = Local::now().format("%Y%m%d_%H%M%S%.3f").to_string();
 
-        for cam in cameras {
-            if cam.enabled && cam.capture_timelapse_photo && !cam.live_view_only {
-                let cam_dir = session_dir.join(format!("fotos_{}", cam.id));
-                let snapshot_file = cam_dir.join(format!("{}_frame_{:05}_{}.jpg", cam.id, idx, timestamp_str));
-                let is_rtsp = matches!(cam.camera_type, crate::state::CameraType::Rtsp);
-                
-                let _ = FfmpegManager::capture_snapshot_frame(&cam.source, is_rtsp, &snapshot_file).await;
+        // 1. Disparo de celular via ADB
+        let adb_conf = state.adb_config.read().await.clone();
+        let serial = state.adb_active_serial.read().await.clone();
+        let adb_fut = async move {
+            if adb_conf.enabled {
+                let _ = AdbManager::trigger_shutter(serial.as_deref()).await;
             }
-        }
+        };
+
+        // 2. Disparo de todas as câmeras em paralelo absoluto
+        let cameras_to_use: Vec<CameraConfig> = if !cameras.is_empty() {
+            let mut cams_guard = state.cameras.write().await;
+            for c in &cameras {
+                cams_guard.insert(c.id.clone(), c.clone());
+            }
+            cameras
+        } else {
+            state.cameras.read().await.values().cloned().collect()
+        };
+
+        let active_cams: Vec<_> = cameras_to_use
+            .into_iter()
+            .filter(|c| c.enabled && (c.capture_timelapse_photo || !c.live_view_only))
+            .collect();
+
+        let cam_futs = active_cams.into_iter().map(|cam| {
+            let s_dir = session_dir.clone();
+            let ts = timestamp_str.clone();
+            let app_h = app.clone();
+            tokio::spawn(async move {
+                let cam_dir = s_dir.join(format!("fotos_{}", cam.id));
+                let filename = format!("{}_frame_{:05}_{}.jpg", cam.id, idx, ts);
+                let snapshot_file = cam_dir.join(&filename);
+                let is_rtsp = matches!(cam.camera_type, crate::state::CameraType::Rtsp);
+
+                match FfmpegManager::capture_snapshot_frame(&cam.id, &cam.source, is_rtsp, &snapshot_file).await {
+                    Ok(()) => {
+                        if let Ok(meta) = tokio::fs::metadata(&snapshot_file).await {
+                            let size = meta.len();
+                            let preview_url = if size > 0 && size < 2_000_000 {
+                                tokio::fs::read(&snapshot_file).await.ok().map(|b| {
+                                    format!("data:image/jpeg;base64,{}", base64::prelude::BASE64_STANDARD.encode(&b))
+                                })
+                            } else {
+                                None
+                            };
+
+                            let evt = CameraPhotoEvent {
+                                camera_id: cam.id.clone(),
+                                camera_name: cam.name.clone(),
+                                filename,
+                                local_path: snapshot_file.to_string_lossy().to_string(),
+                                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                                snapshot_index: idx,
+                                size_bytes: size,
+                                preview_url,
+                            };
+                            let _ = app_h.emit("camera-new-photo", &evt);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("Aviso: Falha ao capturar snapshot da câmera {} ({}): {}", cam.name, cam.id, e);
+                    }
+                }
+            })
+        });
+
+        // Aguarda celular e câmeras simultaneamente
+        let _ = tokio::join!(adb_fut, async {
+            for f in cam_futs {
+                let _ = f.await;
+            }
+        });
     }
 
     Ok(idx)
@@ -176,6 +384,121 @@ pub async fn trigger_manual_snapshot(
 #[tauri::command]
 pub async fn render_timelapse(req: TimelapseRenderRequest) -> Result<String, String> {
     FfmpegManager::render_timelapse(req).await
+}
+
+/// Lista todas as fotos de uma sessão no disco com metadados para a aba Estúdio
+#[tauri::command]
+pub async fn list_session_photos(session_path: String) -> Result<Vec<SessionPhotoItem>, String> {
+    let session_dir = FfmpegManager::resolve_path(&session_path);
+    if !session_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut items = Vec::new();
+    let mut entries = tokio::fs::read_dir(&session_dir)
+        .await
+        .map_err(|e| format!("Erro ao ler pasta da sessão: {}", e))?;
+
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.is_dir() {
+            let folder_name = entry.file_name().to_string_lossy().to_string();
+            if folder_name.starts_with("fotos_") {
+                let raw_cam_id = folder_name.strip_prefix("fotos_").unwrap_or(&folder_name);
+                let cam_id = if raw_cam_id == "celular" {
+                    "celular_adb".to_string()
+                } else {
+                    raw_cam_id.to_string()
+                };
+                if let Ok(mut sub_entries) = tokio::fs::read_dir(&path).await {
+                    while let Ok(Some(file_entry)) = sub_entries.next_entry().await {
+                        let fpath = file_entry.path();
+                        if let Some(ext) = fpath.extension().and_then(|s| s.to_str()) {
+                            let ext_lower = ext.to_lowercase();
+                            if ext_lower == "jpg" || ext_lower == "jpeg" || ext_lower == "png" {
+                                if let Ok(meta) = file_entry.metadata().await {
+                                    let size = meta.len();
+                                    let modified = meta.modified()
+                                        .ok()
+                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0);
+
+                                    // Para os primeiros 60 frames, gera preview em base64 direto
+                                    let preview_url = if items.len() < 60 && size > 0 && size < 1_500_000 {
+                                        tokio::fs::read(&fpath).await.ok().map(|b| {
+                                            format!("data:image/jpeg;base64,{}", base64::prelude::BASE64_STANDARD.encode(&b))
+                                        })
+                                    } else {
+                                        None
+                                    };
+
+                                    items.push(SessionPhotoItem {
+                                        camera_id: cam_id.clone(),
+                                        filename: file_entry.file_name().to_string_lossy().to_string(),
+                                        full_path: fpath.to_string_lossy().to_string(),
+                                        size_bytes: size,
+                                        modified_timestamp: modified,
+                                        preview_url,
+                                        is_valid: size > 1024,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Ordena as fotos por nome de arquivo para sequência correta de timeline
+    items.sort_by(|a, b| a.filename.cmp(&b.filename));
+    Ok(items)
+}
+
+/// Carrega uma foto do disco local e converte em Data URL base64 sob demanda
+#[tauri::command]
+pub async fn get_photo_data_url(file_path: String) -> Result<String, String> {
+    let p = FfmpegManager::resolve_path(&file_path);
+    if !p.exists() {
+        return Err("Arquivo não existe".into());
+    }
+    let bytes = tokio::fs::read(&p)
+        .await
+        .map_err(|e| format!("Erro ao ler imagem: {}", e))?;
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("jpeg").to_lowercase();
+    let mime = if ext == "png" { "image/png" } else { "image/jpeg" };
+    Ok(format!("data:{};base64,{}", mime, base64::prelude::BASE64_STANDARD.encode(&bytes)))
+}
+
+/// Carrega um vídeo MP4 do disco local e converte em Data URL base64 para reprodução em Blob URL no WebView2 (sem manter lock no arquivo)
+#[tauri::command]
+pub async fn get_video_data_url(file_path: String) -> Result<String, String> {
+    let p = FfmpegManager::resolve_path(&file_path);
+    if !p.exists() {
+        return Err(format!("Arquivo de vídeo não encontrado: {}", p.display()));
+    }
+    let bytes = tokio::fs::read(&p)
+        .await
+        .map_err(|e| format!("Erro ao ler vídeo do disco: {}", e))?;
+    Ok(format!(
+        "data:video/mp4;base64,{}",
+        base64::prelude::BASE64_STANDARD.encode(&bytes)
+    ))
+}
+
+/// Inspeciona arquivo de vídeo e valida integridade, átomo moov e duração
+#[tauri::command]
+pub async fn verify_video_file(file_path: String) -> Result<crate::ffmpeg::VideoIntegrityResult, String> {
+    let p = FfmpegManager::resolve_path(&file_path);
+    FfmpegManager::verify_video_file(&p).await
+}
+
+/// Repara vídeo corrompido ou sem fechamento de container MP4
+#[tauri::command]
+pub async fn repair_video_file(file_path: String) -> Result<String, String> {
+    let p = FfmpegManager::resolve_path(&file_path);
+    FfmpegManager::repair_corrupted_video(&p).await
 }
 
 /// Consulta telemetria em tempo real da impressora 3D
@@ -200,7 +523,12 @@ pub async fn start_camera_preview(
 ) -> Result<String, String> {
     let mut procs = state.processes.lock().await;
 
-    // Se já houver um preview rodando para essa câmera, encerra o anterior
+    // Se já houver um preview rodando e ativo para essa câmera, reaproveita sem matar a conexão RTSP
+    if let Some(existing) = procs.preview_processes.get_mut(&camera_id) {
+        if let Ok(None) = existing.try_wait() {
+            return Ok("Preview RTSP já ativo".into());
+        }
+    }
     if let Some(mut existing) = procs.preview_processes.remove(&camera_id) {
         let _ = existing.kill().await;
     }
@@ -214,12 +542,15 @@ pub async fn start_camera_preview(
     }
 }
 
-/// Encerra o streaming de preview de uma câmera RTSP
+/// Encerra o streaming de preview de uma câmera RTSP (exceto se houver gravação de sessão ativa)
 #[tauri::command]
 pub async fn stop_camera_preview(
     state: State<'_, Arc<AppState>>,
     camera_id: String,
 ) -> Result<String, String> {
+    if state.is_session_active.load(Ordering::SeqCst) {
+        return Ok("Mantendo worker RTSP em execução para a sessão ativa".into());
+    }
     let mut procs = state.processes.lock().await;
     if let Some(mut child) = procs.preview_processes.remove(&camera_id) {
         let _ = child.kill().await;
@@ -268,7 +599,7 @@ pub async fn save_app_config(
         *state.adb_config.write().await = adb_config.clone();
     }
     if let Some(ref dir) = base_output_dir {
-        *state.base_output_dir.write().await = PathBuf::from(dir);
+        *state.base_output_dir.write().await = FfmpegManager::resolve_path(dir);
     }
 
     // 2. Persistir no diretório de configuração do usuário
@@ -327,9 +658,282 @@ pub async fn load_app_config(
         *state.adb_config.write().await = adb.clone();
     }
     if let Some(ref dir) = config.base_output_dir {
-        *state.base_output_dir.write().await = PathBuf::from(dir);
+        *state.base_output_dir.write().await = FfmpegManager::resolve_path(dir);
     }
 
     Ok(config)
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectItem {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub created_time: String,
+    pub total_photos: u32,
+    pub camera_folders: Vec<String>,
+    pub rendered_videos: Vec<String>,
+    pub size_bytes: u64,
+    pub is_active: bool,
+}
+
+/// Lista todos os projetos e sessões de timelapses no disco nativo
+#[tauri::command]
+pub async fn list_projects(state: State<'_, Arc<AppState>>) -> Result<Vec<ProjectItem>, String> {
+    let raw_base = state.base_output_dir.read().await.to_string_lossy().to_string();
+    let base_dir = FfmpegManager::resolve_path(&raw_base);
+    if !base_dir.exists() {
+        let _ = tokio::fs::create_dir_all(&base_dir).await;
+    }
+
+    let active_session_path = {
+        let s_guard = state.current_session.read().await;
+        s_guard.as_ref().map(|s| s.session_path.clone())
+    };
+
+    let mut projects = Vec::new();
+    let mut entries = match tokio::fs::read_dir(&base_dir).await {
+        Ok(e) => e,
+        Err(e) => return Err(format!("Erro ao ler diretório de projetos: {}", e)),
+    };
+
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.is_dir() {
+            let folder_name = entry.file_name().to_string_lossy().to_string();
+            let mut total_photos = 0u32;
+            let mut camera_folders = Vec::new();
+            let mut rendered_videos = Vec::new();
+            let mut total_size = 0u64;
+
+            if let Ok(mut sub_entries) = tokio::fs::read_dir(&path).await {
+                while let Ok(Some(sub)) = sub_entries.next_entry().await {
+                    let sub_path = sub.path();
+                    let sub_name = sub.file_name().to_string_lossy().to_string();
+
+                    if sub_path.is_dir() {
+                        if sub_name.starts_with("fotos_") {
+                            camera_folders.push(sub_name);
+                            if let Ok(mut photo_entries) = tokio::fs::read_dir(&sub_path).await {
+                                while let Ok(Some(p)) = photo_entries.next_entry().await {
+                                    if let Ok(m) = p.metadata().await {
+                                        total_size += m.len();
+                                        total_photos += 1;
+                                    }
+                                }
+                            }
+                        } else if sub_name == "videos_brutos" {
+                            if let Ok(mut v_entries) = tokio::fs::read_dir(&sub_path).await {
+                                while let Ok(Some(v)) = v_entries.next_entry().await {
+                                    if let Ok(m) = v.metadata().await {
+                                        total_size += m.len();
+                                        let vname = v.file_name().to_string_lossy().to_string();
+                                        if m.len() > 256 && !vname.starts_with("fixed_") && !vname.ends_with("_fixing_tmp.mp4") {
+                                            rendered_videos.push(format!("videos_brutos/{}", vname));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(ext) = sub_path.extension().and_then(|s| s.to_str()) {
+                        let ext_l = ext.to_lowercase();
+                        if (ext_l == "mp4" || ext_l == "mkv") && !sub_name.ends_with("_fixing_tmp.mp4") {
+                            if let Ok(m) = sub.metadata().await {
+                                total_size += m.len();
+                                if m.len() > 128 {
+                                    rendered_videos.push(sub_name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Ordena vídeos para que as renderizações principais fiquem no topo (mais recentes primeiro) e vídeos brutos depois
+            rendered_videos.sort_by(|a, b| {
+                let a_raw = a.starts_with("videos_brutos/");
+                let b_raw = b.starts_with("videos_brutos/");
+                match (a_raw, b_raw) {
+                    (false, true) => std::cmp::Ordering::Less,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    _ => b.cmp(a),
+                }
+            });
+
+            let path_str = path.to_string_lossy().to_string();
+            let is_active = active_session_path.as_deref() == Some(&path_str);
+
+            let created_time = entry.metadata().await
+                .ok()
+                .and_then(|m| m.created().or_else(|_| m.modified()).ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| {
+                    chrono::DateTime::from_timestamp(d.as_secs() as i64, 0)
+                        .map(|dt| dt.format("%d/%m/%Y %H:%M").to_string())
+                        .unwrap_or_else(|| "Recente".into())
+                })
+                .unwrap_or_else(|| "Recente".into());
+
+            projects.push(ProjectItem {
+                id: folder_name.clone(),
+                name: folder_name,
+                path: path_str,
+                created_time,
+                total_photos,
+                camera_folders,
+                rendered_videos,
+                size_bytes: total_size,
+                is_active,
+            });
+        }
+    }
+
+    projects.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(projects)
+}
+
+/// Abre pasta no Explorador de Arquivos do Sistema Operacional (Windows Explorer, Finder ou XDG)
+#[tauri::command]
+pub async fn open_folder_in_os(folder_path: String) -> Result<String, String> {
+    let p = FfmpegManager::resolve_path(&folder_path);
+    if !p.exists() {
+        return Err(format!("A pasta informada não existe no disco: {}", p.display()));
+    }
+
+    let target_str = p.to_string_lossy().to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer")
+            .arg(&target_str)
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir Explorer: {}", e))?;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&target_str)
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir gerenciador de arquivos: {}", e))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&target_str)
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir Finder: {}", e))?;
+    }
+
+    Ok("Pasta aberta no sistema operacional".into())
+}
+
+/// Exclui um projeto/sessão do disco liberando antes quaisquer processos ou handles abertos
+#[tauri::command]
+pub async fn delete_project(
+    state: State<'_, Arc<AppState>>,
+    project_path: String,
+) -> Result<String, String> {
+    let target_dir = FfmpegManager::resolve_path(&project_path);
+    if !target_dir.exists() {
+        return Ok("A pasta do projeto já foi removida.".into());
+    }
+
+    // Se a sessão a ser excluída for a sessão atual, encerra os subprocessos de gravação primeiro
+    let is_target_current = {
+        let s_guard = state.current_session.read().await;
+        if let Some(ref s) = *s_guard {
+            FfmpegManager::resolve_path(&s.session_path) == target_dir
+        } else {
+            false
+        }
+    };
+
+    if is_target_current {
+        state.terminate_all_subprocesses().await;
+        *state.current_session.write().await = None;
+    }
+
+    // Tenta remover o diretório; caso o Windows ainda esteja liberando algum handle do Explorer/WebView2, faz retry
+    for attempt in 0..4 {
+        match tokio::fs::remove_dir_all(&target_dir).await {
+            Ok(()) => {
+                return Ok(format!("Projeto '{}' excluído com sucesso.", target_dir.display()));
+            }
+            Err(e) => {
+                if attempt == 3 {
+                    return Err(format!("Não foi possível excluir a pasta {}: {}", target_dir.display(), e));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+    }
+
+    Ok("Projeto excluído.".into())
+}
+
+/// Abre o seletor nativo de pastas do sistema operacional para escolher onde salvar todos os projetos e timelapses
+#[tauri::command]
+pub async fn pick_output_folder(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<String>, String> {
+    let mut selected: Option<String> = None;
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps_script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Selecione a pasta onde salvar os projetos e timelapses do PrintPulse Studio'; $f.ShowNewFolderButton = $true; $top = New-Object System.Windows.Forms.Form; $top.TopMost = $true; if ($f.ShowDialog($top) -eq 'OK') { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $f.SelectedPath }";
+        let mut cmd = crate::process_utils::create_async_command("powershell");
+        cmd.args(["-NoProfile", "-STA", "-Command", ps_script]);
+        if let Ok(out) = cmd.output().await {
+            if out.status.success() {
+                let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path_str.is_empty() {
+                    selected = Some(path_str);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = crate::process_utils::create_async_command("zenity");
+        cmd.args(["--file-selection", "--directory", "--title=Selecionar pasta de salvamento"]);
+        if let Ok(out) = cmd.output().await {
+            if out.status.success() {
+                let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path_str.is_empty() {
+                    selected = Some(path_str);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = crate::process_utils::create_async_command("osascript");
+        cmd.args(["-e", "POSIX path of (choose folder with prompt \"Selecione a pasta de salvamento:\")"]);
+        if let Ok(out) = cmd.output().await {
+            if out.status.success() {
+                let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path_str.is_empty() {
+                    selected = Some(path_str);
+                }
+            }
+        }
+    }
+
+    if let Some(ref folder) = selected {
+        let resolved = FfmpegManager::resolve_path(folder);
+        let _ = tokio::fs::create_dir_all(&resolved).await;
+        *state.base_output_dir.write().await = resolved;
+    }
+
+    Ok(selected)
+}
+
+
 

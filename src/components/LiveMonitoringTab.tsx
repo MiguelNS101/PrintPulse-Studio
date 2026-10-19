@@ -32,11 +32,14 @@ import {
   PrinterTelemetry,
   LogEvent,
   AdbPhotoEvent,
+  AdbConfig,
 } from '../types';
 import { TauriBridge } from '../services/tauriBridge';
+import { ConfigStorage } from '../services/storage';
 
 interface LiveMonitoringTabProps {
   cameras: CameraConfig[];
+  adbConfig: AdbConfig;
   session: SessionMetadata | null;
   onStartSession: () => void;
   onStopSession: () => void;
@@ -48,6 +51,7 @@ interface LiveMonitoringTabProps {
 
 export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
   cameras,
+  adbConfig,
   session,
   onStartSession,
   onStopSession,
@@ -64,6 +68,26 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
   const [photoFlash, setPhotoFlash] = useState(false);
   const [logFilter, setLogFilter] = useState<'all' | 'adb' | 'ffmpeg' | 'printer' | 'camera'>('all');
 
+  // IP persistente do ADB exibido e editável no monitoramento
+  const [adbIpInput, setAdbIpInput] = useState<string>(() => adbConfig.wifiAddress || ConfigStorage.getLastAdbIp());
+  const [ipSavedAlert, setIpSavedAlert] = useState(false);
+
+  useEffect(() => {
+    if (adbConfig.wifiAddress) {
+      setAdbIpInput(adbConfig.wifiAddress);
+    }
+  }, [adbConfig.wifiAddress]);
+
+  const handleSaveAdbIp = () => {
+    const clean = adbIpInput.trim();
+    if (clean) {
+      ConfigStorage.saveAdbIp(clean);
+      ConfigStorage.saveAdbConfig({ ...adbConfig, wifiAddress: clean });
+    }
+    setIpSavedAlert(true);
+    setTimeout(() => setIpSavedAlert(false), 2500);
+  };
+
   // Referência para webcam real caso haja alguma câmera USB conectada
   const videoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
 
@@ -73,16 +97,43 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
   const [capturingFrame, setCapturingFrame] = useState<Record<string, boolean>>({});
   const [reconnectingCamera, setReconnectingCamera] = useState<Record<string, boolean>>({});
 
-  // Inscrição em logs e fotos do celular (apenas no montagem)
+  const [cameraPhotos, setCameraPhotos] = useState<Record<string, AdbPhotoEvent>>({});
+  const [cameraFlashes, setCameraFlashes] = useState<Record<string, boolean>>({});
+  const [cameraPipExpanded, setCameraPipExpanded] = useState<Record<string, boolean>>({});
+
+  // Inscrição em logs e fotos (apenas no montagem)
   useEffect(() => {
     const unsubLogs = bridge.subscribeLogs((newLog) => {
       setLogs((prev) => [newLog, ...prev.slice(0, 199)]);
     });
 
     const unsubPhotos = bridge.subscribePhotos((photo) => {
-      setLatestPhoto(photo);
-      setPhotoFlash(true);
-      setTimeout(() => setPhotoFlash(false), 500);
+      const isPhone =
+        (photo.cameraId === 'celular_adb' ||
+          photo.cameraId === 'celular' ||
+          (!photo.cameraId && !!photo.filename?.startsWith('celular_'))) &&
+        !photo.localPath?.includes('fotos_rtsp_') &&
+        !photo.localPath?.includes('fotos_usb_') &&
+        !photo.localPath?.includes('fotos_dshow_');
+
+      if (isPhone) {
+        if (photo.previewUrl) {
+          setLatestPhoto(photo);
+          setPhotoFlash(true);
+          setTimeout(() => setPhotoFlash(false), 500);
+        }
+      } else if (photo.cameraId && photo.cameraId !== 'celular_adb' && photo.cameraId !== 'celular') {
+        const cId = photo.cameraId;
+        setCameraPhotos((prev) => ({ ...prev, [cId]: photo }));
+        setCameraFlashes((prev) => ({ ...prev, [cId]: true }));
+        setCameraPipExpanded((prev) => ({ ...prev, [cId]: true }));
+        setTimeout(() => {
+          setCameraFlashes((prev) => ({ ...prev, [cId]: false }));
+        }, 600);
+        setTimeout(() => {
+          setCameraPipExpanded((prev) => ({ ...prev, [cId]: false }));
+        }, 4500);
+      }
     });
 
     return () => {
@@ -90,6 +141,15 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
       unsubPhotos();
     };
   }, []);
+
+  // Inicia o monitoramento contínuo e inteligente de fotos do celular via ADB
+  useEffect(() => {
+    if (adbConfig.enabled) {
+      bridge.startAdbMonitoring().catch((err) => {
+        console.warn('startAdbMonitoring notice:', err);
+      });
+    }
+  }, [adbConfig.enabled, adbConfig.isConnected]);
 
   // Chave estável para evitar reconexões infinitas quando outro estado do app mudar
   const rtspCameras = cameras.filter((cam) => cam.enabled && cam.cameraType === 'rtsp');
@@ -126,15 +186,6 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
         setRtspErrors((prev) => ({ ...prev, [cam.id]: errMsg }));
       });
       unsubsRtsp.push(unsubErr);
-
-      // Dispara uma captura de frame pontual inicial para feedback rápido
-      bridge.grabRtspFrame(cam.source).then((initialFrame) => {
-        if (initialFrame) {
-          setRtspFrames((prev) => ({ ...prev, [cam.id]: initialFrame }));
-        }
-      }).catch(() => {
-        // Ignora silenciosamente fallback inicial enquanto o streaming contínuo conecta
-      });
     });
 
     return () => {
@@ -320,14 +371,35 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
                 <Smartphone className="w-3.5 h-3.5" />
               </div>
               <div>
-                <span className="font-bold text-xs text-white drop-shadow">Celular Android (Open Camera via ADB)</span>
-                <span className="block text-[10px] text-emerald-300 font-mono">PASTA: /sdcard/DCIM/OpenCamera</span>
+                <span className="font-bold text-xs text-white drop-shadow">
+                  Celular Android {adbConfig.deviceModel ? `(${adbConfig.deviceModel})` : '(Open Camera / Câmera Padrão)'}
+                </span>
+                <span className="block text-[10px] text-emerald-400 font-mono flex items-center gap-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse inline-block" />
+                  DETECÇÃO AUTOMÁTICA ATIVA (Camera & OpenCamera)
+                </span>
               </div>
             </div>
 
-            <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-950/80 text-emerald-300 border border-emerald-700">
-              TIMELAPSE ADB
-            </span>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={async () => {
+                  try {
+                    await bridge.testAdbPhotoCapture();
+                  } catch (e: any) {
+                    alert(`Erro ao acionar celular via ADB: ${e.message || e}`);
+                  }
+                }}
+                className="px-2.5 py-1 text-[11px] font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-lg flex items-center gap-1 transition-all shadow-sm"
+                title="Dispara o obturador do celular via ADB e sincroniza a foto imediatamente"
+              >
+                <Camera className="w-3 h-3" />
+                <span>📸 Disparar Celular</span>
+              </button>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-950/80 text-emerald-300 border border-emerald-700">
+                TIMELAPSE ADB
+              </span>
+            </div>
           </div>
 
           {/* Área da Imagem do Celular (sem mockups falsos) */}
@@ -335,12 +407,45 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
             {latestPhoto?.previewUrl ? (
               <img src={latestPhoto.previewUrl} alt="Foto Capturada" className="w-full h-full object-contain" />
             ) : (
-              <div className="text-center p-6 text-slate-500 space-y-2">
+              <div className="text-center p-6 text-slate-500 space-y-3">
                 <Smartphone className="w-10 h-10 mx-auto text-slate-700" />
-                <p className="text-xs text-slate-400 font-medium">Aguardando disparo de fotos do celular...</p>
-                <p className="text-[11px] text-slate-600 max-w-xs mx-auto">
-                  Quando o microswitch acionar a foto ou você clicar em "Disparo Manual", a foto puxada via ADB aparecerá aqui.
-                </p>
+                <div>
+                  <p className="text-xs text-slate-300 font-medium">Aguardando fotos do celular...</p>
+                  <p className="text-[11px] text-slate-400 max-w-xs mx-auto mt-0.5">
+                    Tire uma foto diretamente no celular (aplicativo de câmera, tecla volume ou microswitch) ou clique abaixo: a foto será reconhecida e aparecerá aqui em alta definição!
+                  </p>
+                </div>
+                <button
+                  onClick={async () => {
+                    try {
+                      await bridge.testAdbPhotoCapture();
+                    } catch (e: any) {
+                      alert(`Falha ao testar celular: ${e.message || e}`);
+                    }
+                  }}
+                  className="px-3 py-1.5 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-emerald-300 rounded-lg border border-emerald-800/80 transition-colors inline-flex items-center gap-1.5 shadow"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>📸 Tirar Foto de Teste via ADB</span>
+                </button>
+              </div>
+            )}
+
+            {latestPhoto?.previewUrl && (
+              <div className="absolute top-12 right-2 opacity-0 group-hover:opacity-100 transition-opacity z-20">
+                <button
+                  onClick={async () => {
+                    try {
+                      await bridge.testAdbPhotoCapture();
+                    } catch (e: any) {
+                      alert(`Erro: ${e.message || e}`);
+                    }
+                  }}
+                  className="px-2 py-1 bg-black/80 hover:bg-black text-emerald-300 text-[10px] font-mono rounded border border-emerald-800 backdrop-blur shadow"
+                  title="Tirar e sincronizar nova foto agora via ADB"
+                >
+                  📸 Nova Foto
+                </button>
               </div>
             )}
 
@@ -354,6 +459,43 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
                 <span className="text-slate-400">{latestPhoto.timestamp}</span>
               </div>
             )}
+          </div>
+
+          {/* Barra de IP persistente do ADB */}
+          <div className="bg-slate-950/95 border-t border-slate-800 p-2.5 px-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-slate-400 font-medium">IP Wi-Fi (ADB):</span>
+              <input
+                type="text"
+                value={adbIpInput}
+                onChange={(e) => setAdbIpInput(e.target.value)}
+                placeholder="192.168.1.150:5555"
+                className="bg-slate-900 border border-slate-800 focus:border-cyan-500 rounded-lg px-2.5 py-1 text-xs text-emerald-300 font-mono w-44 outline-none"
+              />
+              <button
+                onClick={handleSaveAdbIp}
+                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold rounded-lg text-[11px] transition-colors shadow-sm"
+              >
+                {ipSavedAlert ? '✓ IP Salvo!' : 'Salvar IP'}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2 text-[11px]">
+              <button
+                onClick={async () => {
+                  handleSaveAdbIp();
+                  try {
+                    const res = await bridge.testAdbConnection(adbIpInput || undefined);
+                    alert(`Conectado com sucesso ao aparelho: ${res.model} (${res.serial})`);
+                  } catch (e: any) {
+                    alert(`Erro ao conectar via ADB: ${e.message || e}`);
+                  }
+                }}
+                className="text-cyan-400 hover:text-cyan-300 hover:underline font-mono"
+              >
+                ⚡ Conectar Celular
+              </button>
+            </div>
           </div>
         </div>
 
@@ -583,6 +725,10 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
                 </div>
               )}
 
+              {cameraFlashes[cam.id] && (
+                <div className="absolute inset-0 bg-white/40 pointer-events-none animate-ping z-30"></div>
+              )}
+
               {/* Overlay Inferior */}
               <div className="absolute bottom-2 left-2 z-20 bg-black/80 backdrop-blur-sm px-2.5 py-1 rounded-lg border border-slate-800 text-[11px] font-mono flex items-center gap-2 text-slate-200">
                 <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
@@ -590,6 +736,43 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
                 <span className="text-slate-500">•</span>
                 <span className="text-slate-400">{cam.resolution || '1080p'}</span>
               </div>
+
+              {cameraPhotos[cam.id] && (
+                <div
+                  onClick={() =>
+                    setCameraPipExpanded((prev) => ({ ...prev, [cam.id]: !prev[cam.id] }))
+                  }
+                  className="absolute bottom-2 right-2 z-30 cursor-pointer transition-all duration-300"
+                  title="Clique para expandir/recolher miniatura PiP da última foto capturada nesta câmera"
+                >
+                  {cameraPipExpanded[cam.id] && cameraPhotos[cam.id].previewUrl ? (
+                    <div className="bg-slate-950/95 border-2 border-emerald-400 rounded-xl p-1.5 shadow-2xl w-44 space-y-1 animate-in fade-in zoom-in-95 duration-200">
+                      <div className="relative aspect-video rounded-lg overflow-hidden bg-black">
+                        <img
+                          src={cameraPhotos[cam.id].previewUrl}
+                          alt={`Foto ${cam.name}`}
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-emerald-500 text-slate-950 font-extrabold text-[9px] font-mono uppercase shadow">
+                          PiP • {cam.name}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] font-mono px-1 text-emerald-300">
+                        <span className="flex items-center gap-1 font-bold">
+                          <Camera className="w-3 h-3 text-emerald-400" />
+                          Foto #{cameraPhotos[cam.id].snapshotIndex}
+                        </span>
+                        <span className="text-slate-400">{cameraPhotos[cam.id].timestamp}</span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="bg-emerald-950/95 hover:bg-emerald-900 border border-emerald-500/80 px-2.5 py-1 rounded-lg text-[10px] font-mono text-emerald-300 flex items-center gap-1.5 shadow-lg">
+                      <Camera className="w-3 h-3 text-emerald-400" />
+                      <span>PiP Foto #{cameraPhotos[cam.id].snapshotIndex} ({cam.name})</span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         ))}

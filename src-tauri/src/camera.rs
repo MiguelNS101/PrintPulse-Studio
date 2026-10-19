@@ -2,6 +2,7 @@
 //! e Gerenciamento de Conexões RTSP de Câmeras IP (TP-Link Tapo, Bambu Lab, etc.) com Streaming ao Vivo
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use tauri::{AppHandle, Emitter};
 use crate::process_utils::create_async_command;
@@ -17,7 +18,73 @@ pub struct VideoDevice {
 
 pub struct CameraManager;
 
+static LATEST_RTSP_FRAMES: std::sync::OnceLock<
+    tokio::sync::RwLock<std::collections::HashMap<String, (std::time::Instant, Vec<u8>)>>,
+> = std::sync::OnceLock::new();
+
+static ACTIVE_VIDEO_WRITERS: std::sync::OnceLock<
+    tokio::sync::RwLock<std::collections::HashMap<String, tokio::sync::mpsc::Sender<Vec<u8>>>>,
+> = std::sync::OnceLock::new();
+
+fn rtsp_frame_cache() -> &'static tokio::sync::RwLock<std::collections::HashMap<String, (std::time::Instant, Vec<u8>)>> {
+    LATEST_RTSP_FRAMES.get_or_init(|| tokio::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn active_video_writers() -> &'static tokio::sync::RwLock<std::collections::HashMap<String, tokio::sync::mpsc::Sender<Vec<u8>>>> {
+    ACTIVE_VIDEO_WRITERS.get_or_init(|| tokio::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
 impl CameraManager {
+    /// Retorna o último frame JPEG em memória para a URL RTSP ou ID de câmera se tiver menos de 5 segundos (sincronia <1ms)
+    pub async fn get_cached_rtsp_frame(raw_key: &str) -> Option<Vec<u8>> {
+        let (clean_url, _) = Self::parse_rtsp_url_and_transport(raw_key);
+        let cache = rtsp_frame_cache().read().await;
+        if let Some((ts, bytes)) = cache.get(&clean_url).or_else(|| cache.get(raw_key)) {
+            if ts.elapsed() < std::time::Duration::from_millis(5000) && bytes.len() > 1000 {
+                return Some(bytes.clone());
+            }
+        }
+        None
+    }
+
+    /// Registra um canal de gravação contínua de vídeo bruto para receber frames em tempo real
+    pub async fn register_video_writer(key: String, sender: tokio::sync::mpsc::Sender<Vec<u8>>) {
+        let mut writers = active_video_writers().write().await;
+        writers.insert(key, sender);
+    }
+
+    /// Limpa todos os canais de gravação contínua (fecha stdin dos processos FFmpeg graciosamente)
+    pub async fn clear_video_writers() {
+        let mut writers = active_video_writers().write().await;
+        writers.clear();
+    }
+
+    /// Armazena um frame JPEG no cache de memória e encaminha para o gravador de vídeo bruto ativo
+    pub async fn push_camera_frame(camera_id: &str, source_key: Option<&str>, frame_bytes: Vec<u8>) {
+        if frame_bytes.len() <= 1000 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        {
+            let mut cache = rtsp_frame_cache().write().await;
+            cache.insert(camera_id.to_string(), (now, frame_bytes.clone()));
+            if let Some(src) = source_key {
+                let (clean_url, _) = Self::parse_rtsp_url_and_transport(src);
+                cache.insert(clean_url, (now, frame_bytes.clone()));
+            }
+        }
+        {
+            let writers = active_video_writers().read().await;
+            if let Some(tx) = writers.get(camera_id) {
+                let _ = tx.try_send(frame_bytes.clone());
+            } else if let Some(src) = source_key {
+                let (clean_url, _) = Self::parse_rtsp_url_and_transport(src);
+                if let Some(tx) = writers.get(&clean_url) {
+                    let _ = tx.try_send(frame_bytes);
+                }
+            }
+        }
+    }
     /// Detecta dispositivos de vídeo conectados localmente
     pub async fn enumerate_local_devices() -> Result<Vec<VideoDevice>, String> {
         let mut devices = Vec::new();
@@ -82,24 +149,66 @@ impl CameraManager {
             .map(|s| s.trim().to_string())
     }
 
+    /// Separa a URL RTSP limpa (sem query params como ?transport=... que quebram o path na câmera)
+    /// e determina o protocolo de transporte RTSP ('tcp', 'udp' ou 'udp+tcp')
+    pub fn parse_rtsp_url_and_transport(raw: &str) -> (String, &'static str) {
+        let transport = if raw.contains("transport=udp") {
+            "udp"
+        } else if raw.contains("transport=auto") {
+            "udp+tcp"
+        } else {
+            "tcp"
+        };
+
+        let clean_url = if let Some(idx) = raw.find('?') {
+            raw[..idx].to_string()
+        } else {
+            raw.to_string()
+        };
+
+        (clean_url, transport)
+    }
+
     /// Testa a conectividade com uma Câmera RTSP (ex: TP-Link Tapo ou Bambu Lab)
     pub async fn test_rtsp_stream(rtsp_url: &str) -> Result<String, String> {
+        let (clean_url, transport) = Self::parse_rtsp_url_and_transport(rtsp_url);
+
         let mut cmd = create_async_command("ffprobe");
         cmd.args([
             "-v", "error",
-            "-rtsp_transport", "tcp",
-            "-stimeout", "5000000",
-            "-analyzeduration", "1000000",
-            "-probesize", "1000000",
-            "-i", rtsp_url,
+            "-rtsp_transport", transport,
+            "-i", &clean_url,
             "-show_entries", "stream=width,height,r_frame_rate,codec_name",
             "-of", "default=noprint_wrappers=1",
         ]);
         let probe_fut = cmd.output();
 
-        let child = match tokio::time::timeout(std::time::Duration::from_secs(8), probe_fut).await {
+        let child = match tokio::time::timeout(std::time::Duration::from_secs(10), probe_fut).await {
             Ok(res) => res.map_err(|e| format!("Falha ao invocar ffprobe: {}. Verifique se o FFmpeg/ffprobe está instalado no sistema.", e))?,
-            Err(_) => return Err("Tempo limite esgotado (8s) ao testar stream RTSP. Verifique o IP e a porta da câmera.".into()),
+            Err(_) => {
+                // Se falhou com TCP, tenta fallback rápido com UDP antes de desistir
+                if transport == "tcp" {
+                    let mut udp_cmd = create_async_command("ffprobe");
+                    udp_cmd.args([
+                        "-v", "error",
+                        "-rtsp_transport", "udp",
+                        "-i", &clean_url,
+                        "-show_entries", "stream=width,height,r_frame_rate,codec_name",
+                        "-of", "default=noprint_wrappers=1",
+                    ]);
+                    if let Ok(Ok(udp_res)) = tokio::time::timeout(std::time::Duration::from_secs(8), udp_cmd.output()).await {
+                        if udp_res.status.success() {
+                            let out = String::from_utf8_lossy(&udp_res.stdout).trim().to_string();
+                            return Ok(if out.is_empty() {
+                                "Conexão RTSP bem-sucedida via UDP! Stream ativo.".into()
+                            } else {
+                                format!("Conectado via UDP:\n{}", out)
+                            });
+                        }
+                    }
+                }
+                return Err("Tempo limite esgotado (10s) ao testar stream RTSP. Verifique o IP, porta e se a câmera está online.".into());
+            }
         };
 
         if child.status.success() {
@@ -110,6 +219,28 @@ impl CameraManager {
                 Ok(output)
             }
         } else {
+            // Se falhou no TCP, tenta tentativa única com UDP
+            if transport == "tcp" {
+                let mut udp_cmd = create_async_command("ffprobe");
+                udp_cmd.args([
+                    "-v", "error",
+                    "-rtsp_transport", "udp",
+                    "-i", &clean_url,
+                    "-show_entries", "stream=width,height,r_frame_rate,codec_name",
+                    "-of", "default=noprint_wrappers=1",
+                ]);
+                if let Ok(Ok(udp_res)) = tokio::time::timeout(std::time::Duration::from_secs(8), udp_cmd.output()).await {
+                    if udp_res.status.success() {
+                        let out = String::from_utf8_lossy(&udp_res.stdout).trim().to_string();
+                        return Ok(if out.is_empty() {
+                            "Conexão RTSP bem-sucedida via UDP! Stream ativo.".into()
+                        } else {
+                            format!("Conectado via UDP:\n{}", out)
+                        });
+                    }
+                }
+            }
+
             let err = String::from_utf8_lossy(&child.stderr).trim().to_string();
             let friendly = if err.to_lowercase().contains("401") || err.to_lowercase().contains("unauthorized") {
                 "Falha de autenticação: credenciais RTSP incorretas.".to_string()
@@ -130,21 +261,20 @@ impl CameraManager {
         camera_id: String,
         rtsp_url: String,
     ) -> Result<tokio::process::Child, String> {
+        let (clean_url, transport) = Self::parse_rtsp_url_and_transport(&rtsp_url);
+
         let mut cmd = create_async_command("ffmpeg");
         cmd.args([
             "-y",
-            "-rtsp_transport", "tcp",
-            "-stimeout", "5000000",
+            "-rtsp_transport", transport,
             "-fflags", "nobuffer",
-            "-analyzeduration", "1000000",
-            "-probesize", "1000000",
-            "-i", &rtsp_url,
-            "-vf", "fps=15,scale=1280:720:force_original_aspect_ratio=decrease",
+            "-flags", "low_delay",
+            "-i", &clean_url,
+            "-vf", "fps=12,scale=1920:1080:force_original_aspect_ratio=decrease",
             "-an",
             "-f", "image2pipe",
             "-vcodec", "mjpeg",
-            "-q:v", "4",
-            "-flush_packets", "1",
+            "-q:v", "2",
             "pipe:1",
         ])
         .stdout(std::process::Stdio::piped())
@@ -152,20 +282,22 @@ impl CameraManager {
         .kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|e| format!("Falha ao iniciar processo FFmpeg de preview: {}. Verifique se o FFmpeg está instalado no PATH do sistema.", e))?;
+        crate::process_utils::register_child_pid(child.id());
         let stdout = child.stdout.take().ok_or_else(|| "Falha ao capturar stdout do FFmpeg".to_string())?;
         let stderr = child.stderr.take();
 
         let cam_id_clone = camera_id.clone();
+        let clean_url_clone = clean_url.clone();
         let app_clone = app.clone();
 
-        // Task de leitura e emissão de frames JPEG
+        // Task de leitura e emissão de frames JPEG + cache em memória para disparo instantâneo (<1ms)
         tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
             use base64::prelude::*;
 
             let mut reader = tokio::io::BufReader::new(stdout);
             let mut buffer = Vec::new();
-            let mut temp = [0u8; 16384];
+            let mut temp = [0u8; 32768];
 
             while let Ok(n) = reader.read(&mut temp).await {
                 if n == 0 {
@@ -175,19 +307,21 @@ impl CameraManager {
 
                 // Extrai frames JPEG delimitados por SOI (0xFF, 0xD8) e EOI (0xFF, 0xD9)
                 while let Some(frame_bytes) = extract_one_jpeg_frame(&mut buffer) {
+                    CameraManager::push_camera_frame(&cam_id_clone, Some(&clean_url_clone), frame_bytes.clone()).await;
                     let b64 = BASE64_STANDARD.encode(&frame_bytes);
                     let data_url = format!("data:image/jpeg;base64,{}", b64);
                     let _ = app_clone.emit(&format!("rtsp-frame-{}", cam_id_clone), &data_url);
                 }
 
                 // Proteção contra vazamento de memória se buffer crescer sem encontrar delimitadores
-                if buffer.len() > 2_000_000 {
+                if buffer.len() > 4_000_000 {
                     buffer.clear();
                 }
             }
         });
 
-        // Task para monitorar stderr do FFmpeg e relatar erros reais e fatais de rede
+        // Task para monitorar stderr do FFmpeg e relatar apenas erros REAIS e FATAIS de rede
+        // (nunca disparando falsos positivos na linha de conexão com '?timeout=')
         if let Some(err_pipe) = stderr {
             let cam_id_err = camera_id.clone();
             let app_err = app.clone();
@@ -198,22 +332,22 @@ impl CameraManager {
                     let lower = line.to_lowercase();
                     let is_fatal = lower.contains("connection refused")
                         || lower.contains("connection timed out")
-                        || lower.contains("timed out")
+                        || lower.contains("operation timed out")
+                        || lower.contains("failed: connection timed out")
                         || lower.contains("401 unauthorized")
                         || lower.contains("server returned 401")
                         || lower.contains("server returned 404")
                         || lower.contains("network is unreachable")
                         || lower.contains("no route to host")
-                        || lower.contains("could not find stream")
-                        || lower.contains("option not found")
-                        || lower.contains("unrecognized option");
+                        || lower.contains("method describe failed")
+                        || lower.contains("could not find stream information");
 
                     if is_fatal {
                         let friendly = if lower.contains("401") || lower.contains("unauthorized") {
                             "Falha de autenticação: usuário ou senha RTSP incorretos.".to_string()
                         } else if lower.contains("refused") {
                             "Conexão recusada pela câmera (porta RTSP 554 fechada ou ocupada).".to_string()
-                        } else if lower.contains("timed out") || lower.contains("timeout") {
+                        } else if lower.contains("timed out") {
                             "Tempo de resposta esgotado (timeout ao conectar à câmera).".to_string()
                         } else {
                             line.clone()
@@ -228,16 +362,34 @@ impl CameraManager {
         Ok(child)
     }
 
-    /// Captura um único frame estático da câmera RTSP de forma segura com timeout
+    /// Captura um único frame estático da câmera RTSP de forma segura com timeout e fallback TCP -> UDP
     pub async fn grab_single_frame(source: &str) -> Result<String, String> {
+        let (clean_url, transport) = Self::parse_rtsp_url_and_transport(source);
+
+        if source.contains("transport=") {
+            return Self::grab_single_frame_transport(&clean_url, transport).await;
+        }
+
+        // Tenta primeiro com TCP
+        match Self::grab_single_frame_transport(&clean_url, "tcp").await {
+            Ok(frame) => Ok(frame),
+            Err(tcp_err) => {
+                log::warn!("[RTSP grab] Tentativa via TCP falhou ({}), tentando via UDP...", tcp_err);
+                // Fallback automático para UDP
+                match Self::grab_single_frame_transport(&clean_url, "udp").await {
+                    Ok(frame) => Ok(frame),
+                    Err(_) => Err(tcp_err), // Retorna o erro principal se ambos falharem
+                }
+            }
+        }
+    }
+
+    async fn grab_single_frame_transport(clean_url: &str, transport: &str) -> Result<String, String> {
         let mut cmd = create_async_command("ffmpeg");
         cmd.args([
             "-y",
-            "-rtsp_transport", "tcp",
-            "-stimeout", "5000000",
-            "-analyzeduration", "1000000",
-            "-probesize", "1000000",
-            "-i", source,
+            "-rtsp_transport", transport,
+            "-i", clean_url,
             "-an",
             "-vframes", "1",
             "-f", "image2",
@@ -247,9 +399,9 @@ impl CameraManager {
         ]);
         let ffmpeg_fut = cmd.output();
 
-        let child = match tokio::time::timeout(std::time::Duration::from_secs(8), ffmpeg_fut).await {
+        let child = match tokio::time::timeout(std::time::Duration::from_secs(10), ffmpeg_fut).await {
             Ok(res) => res.map_err(|e| format!("Erro ao executar FFmpeg: {}. Certifique-se de que o FFmpeg está instalado no PATH do sistema.", e))?,
-            Err(_) => return Err("Tempo limite esgotado (8s) ao tentar capturar frame da câmera RTSP. Verifique se a câmera está online e acessível na rede.".to_string()),
+            Err(_) => return Err("Tempo limite esgotado (10s) ao tentar capturar frame da câmera RTSP. Verifique se a câmera está online e acessível na rede.".to_string()),
         };
 
         if child.status.success() && !child.stdout.is_empty() {

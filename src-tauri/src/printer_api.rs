@@ -59,7 +59,7 @@ pub struct PrinterApiManager;
 
 impl PrinterApiManager {
     /// Simula e consulta o status em tempo real com base no protocolo do fabricante
-    pub async fn fetch_status(config: &PrinterConfig) -> Result<PrinterTelemetry, String> {
+    pub async fn fetch_status(_config: &PrinterConfig) -> Result<PrinterTelemetry, String> {
         // No ambiente nativo Rust, aqui são disparadas chamadas HTTP usando reqwest / tokio::net
         // Exemplo:
         // - PrusaLink: GET http://{host}/api/v1/status com header X-Api-Key
