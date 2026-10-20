@@ -207,3 +207,33 @@ export interface ProjectItem {
 
 export type TransmissionAngle = 'all' | 'celular_adb' | string;
 
+export interface RenderProgressEvent {
+  percent: number;
+  currentFrame: number;
+  totalFrames: number;
+  fps: number;
+  speed: string;
+  status: string;
+}
+
+export interface NotificationConfig {
+  enabled: boolean;
+  notifyOnPrintComplete: boolean;
+  notifyOnCameraError: boolean;
+  notifyOnAdbError: boolean;
+  notifyOnRenderComplete: boolean;
+  soundEnabled: boolean;
+  backgroundMonitorIntervalSec: number;
+  cooldownSeconds: number;
+}
+
+export interface DesktopNotificationEvent {
+  id: string;
+  title: string;
+  body: string;
+  level: 'success' | 'error' | 'warn' | 'info';
+  category: 'print_complete' | 'camera_error' | 'adb_error' | 'render_complete' | 'test' | string;
+  timestamp: string;
+  read: boolean;
+}
+

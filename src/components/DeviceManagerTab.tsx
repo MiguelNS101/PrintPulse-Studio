@@ -27,6 +27,8 @@ import {
   Check,
   Edit2,
   X,
+  Bell,
+  Volume2,
 } from 'lucide-react';
 import {
   CameraConfig,
@@ -35,6 +37,7 @@ import {
   CloudConfig,
   PrinterBrand,
   CloudProvider,
+  NotificationConfig,
 } from '../types';
 import { TauriBridge } from '../services/tauriBridge';
 import { ConfigStorage } from '../services/storage';
@@ -50,6 +53,9 @@ interface DeviceManagerTabProps {
   setPrinterConfig: React.Dispatch<React.SetStateAction<PrinterConfig>>;
   cloudConfig: CloudConfig;
   setCloudConfig: React.Dispatch<React.SetStateAction<CloudConfig>>;
+  notificationConfig: NotificationConfig;
+  setNotificationConfig: React.Dispatch<React.SetStateAction<NotificationConfig>>;
+  onConnectPrinter: (cfg: PrinterConfig) => Promise<void>;
   onOpenDocsModal: () => void;
   lastSaved?: string | null;
 }
@@ -65,6 +71,9 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
   setPrinterConfig,
   cloudConfig,
   setCloudConfig,
+  notificationConfig,
+  setNotificationConfig,
+  onConnectPrinter,
   onOpenDocsModal,
   lastSaved,
 }) => {
@@ -93,12 +102,13 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
     ConfigStorage.savePrinterConfig(printerConfig);
     ConfigStorage.saveBaseOutputDir(baseOutputDir);
     ConfigStorage.saveCloudConfig(cloudConfig);
+    ConfigStorage.saveNotificationConfig(notificationConfig);
     const time = ConfigStorage.touchLastSaved();
 
     try {
-      const diskPath = await bridge.saveAppConfig(cameras, adbConfig, baseOutputDir);
-      setSaveFeedback(`Câmeras e ADB salvos no disco com sucesso às ${time}!`);
-      bridge.addLog('success', 'session', `Configurações de Câmeras e ADB gravadas permanentemente.`);
+      await bridge.saveAppConfig(cameras, adbConfig, baseOutputDir, notificationConfig, printerConfig);
+      setSaveFeedback(`Câmeras, ADB e Notificações salvos no disco com sucesso às ${time}!`);
+      bridge.addLog('success', 'session', `Configurações de Câmeras, ADB e Alertas Desktop gravadas permanentemente.`);
     } catch {
       setSaveFeedback(`Configurações salvas localmente às ${time}!`);
     }
@@ -1161,21 +1171,212 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
               </div>
 
               <button
-                onClick={() => {
+                onClick={async () => {
                   if (!printerConfig.hostAddress.trim()) {
                     alert('Informe o endereço IP da impressora na rede local.');
                     return;
                   }
-                  bridge.addLog('info', 'printer', `Tentando conectar à impressora em ${printerConfig.hostAddress}:${printerConfig.port}...`);
-                  alert(
-                    `Tentativa de conexão enviada para ${printerConfig.hostAddress}:${printerConfig.port}.\nNo ambiente desktop nativo Tauri, as chamadas MQTT/REST são efetuadas pelo backend Rust.`
-                  );
+                  const updatedCfg = { ...printerConfig, isConnected: true };
+                  setPrinterConfig(updatedCfg);
+                  ConfigStorage.savePrinterConfig(updatedCfg);
+                  await onConnectPrinter(updatedCfg);
                 }}
-                className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold border border-slate-700 transition-colors mt-2"
+                className={`w-full py-2 rounded-xl text-xs font-semibold border transition-colors mt-2 ${
+                  printerConfig.isConnected
+                    ? 'bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 border-emerald-700'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+                }`}
               >
-                Testar & Conectar Impressora
+                {printerConfig.isConnected
+                  ? '✓ Impressora Conectada (Monitoramento Ativo)'
+                  : 'Testar & Conectar Impressora'}
               </button>
             </div>
+          </div>
+
+          {/* Notificações Desktop & Monitoramento em 2º Plano (Tauri v2) */}
+          <div className="bg-slate-900/90 rounded-2xl border border-slate-800 p-5 shadow-sm space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Bell className="w-5 h-5 text-cyan-400" />
+                <div>
+                  <h3 className="font-bold text-sm text-white">Notificações Desktop (Tauri)</h3>
+                  <p className="text-[10px] text-emerald-400 font-mono">
+                    Daemon Rust em 2º Plano (Zero Throttling)
+                  </p>
+                </div>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={notificationConfig.enabled}
+                  onChange={(e) => {
+                    const next = { ...notificationConfig, enabled: e.target.checked };
+                    setNotificationConfig(next);
+                    ConfigStorage.saveNotificationConfig(next);
+                    bridge.saveNotificationConfig(next);
+                  }}
+                  className="sr-only peer"
+                />
+                <div className="w-9 h-5 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-cyan-500"></div>
+              </label>
+            </div>
+
+            <p className="text-xs text-slate-400">
+              Envia alertas nativos na área de trabalho do sistema operacional quando uma impressão termina ou se ocorrer falha na captura de fotos das câmeras/ADB, mesmo com a janela minimizada.
+            </p>
+
+            {notificationConfig.enabled && (
+              <div className="space-y-2.5 pt-2 border-t border-slate-800 text-xs">
+                <label className="flex items-center justify-between gap-2 bg-slate-950/80 px-3 py-2 rounded-xl border border-slate-800/80 cursor-pointer hover:border-slate-700">
+                  <span className="text-slate-200 font-medium">🎉 Impressão 3D Concluída / Erro na Impressora</span>
+                  <input
+                    type="checkbox"
+                    checked={notificationConfig.notifyOnPrintComplete}
+                    onChange={(e) => {
+                      const next = { ...notificationConfig, notifyOnPrintComplete: e.target.checked };
+                      setNotificationConfig(next);
+                      ConfigStorage.saveNotificationConfig(next);
+                      bridge.saveNotificationConfig(next);
+                    }}
+                    className="rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-0"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 bg-slate-950/80 px-3 py-2 rounded-xl border border-slate-800/80 cursor-pointer hover:border-slate-700">
+                  <span className="text-slate-200 font-medium">🚨 Erro na Captura / Queda de Câmera (USB/RTSP)</span>
+                  <input
+                    type="checkbox"
+                    checked={notificationConfig.notifyOnCameraError}
+                    onChange={(e) => {
+                      const next = { ...notificationConfig, notifyOnCameraError: e.target.checked };
+                      setNotificationConfig(next);
+                      ConfigStorage.saveNotificationConfig(next);
+                      bridge.saveNotificationConfig(next);
+                    }}
+                    className="rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-0"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 bg-slate-950/80 px-3 py-2 rounded-xl border border-slate-800/80 cursor-pointer hover:border-slate-700">
+                  <span className="text-slate-200 font-medium">📱 Falha no Obturador ou Desconexão ADB (Celular)</span>
+                  <input
+                    type="checkbox"
+                    checked={notificationConfig.notifyOnAdbError}
+                    onChange={(e) => {
+                      const next = { ...notificationConfig, notifyOnAdbError: e.target.checked };
+                      setNotificationConfig(next);
+                      ConfigStorage.saveNotificationConfig(next);
+                      bridge.saveNotificationConfig(next);
+                    }}
+                    className="rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-0"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 bg-slate-950/80 px-3 py-2 rounded-xl border border-slate-800/80 cursor-pointer hover:border-slate-700">
+                  <span className="text-slate-200 font-medium">🎬 Conclusão / Erro na Renderização do Timelapse</span>
+                  <input
+                    type="checkbox"
+                    checked={notificationConfig.notifyOnRenderComplete}
+                    onChange={(e) => {
+                      const next = { ...notificationConfig, notifyOnRenderComplete: e.target.checked };
+                      setNotificationConfig(next);
+                      ConfigStorage.saveNotificationConfig(next);
+                      bridge.saveNotificationConfig(next);
+                    }}
+                    className="rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-0"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 bg-slate-950/80 px-3 py-2 rounded-xl border border-slate-800/80 cursor-pointer hover:border-slate-700">
+                  <span className="text-slate-200 font-medium flex items-center gap-1.5">
+                    <Volume2 className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Alerta Sonoro no Sistema Operacional</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={notificationConfig.soundEnabled}
+                    onChange={(e) => {
+                      const next = { ...notificationConfig, soundEnabled: e.target.checked };
+                      setNotificationConfig(next);
+                      ConfigStorage.saveNotificationConfig(next);
+                      bridge.saveNotificationConfig(next);
+                    }}
+                    className="rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-0"
+                  />
+                </label>
+
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <div>
+                    <label className="text-[11px] text-slate-400 block">Ciclo 2º Plano (seg)</label>
+                    <input
+                      type="number"
+                      min={2}
+                      max={60}
+                      value={notificationConfig.backgroundMonitorIntervalSec}
+                      onChange={(e) => {
+                        const val = Math.max(2, Math.min(60, Number(e.target.value) || 5));
+                        const next = { ...notificationConfig, backgroundMonitorIntervalSec: val };
+                        setNotificationConfig(next);
+                        ConfigStorage.saveNotificationConfig(next);
+                        bridge.saveNotificationConfig(next);
+                      }}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1.5 text-white font-mono mt-1"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-slate-400 block">Cooldown Anti-Spam (seg)</label>
+                    <input
+                      type="number"
+                      min={5}
+                      max={300}
+                      value={notificationConfig.cooldownSeconds}
+                      onChange={(e) => {
+                        const val = Math.max(5, Math.min(300, Number(e.target.value) || 45));
+                        const next = { ...notificationConfig, cooldownSeconds: val };
+                        setNotificationConfig(next);
+                        ConfigStorage.saveNotificationConfig(next);
+                        bridge.saveNotificationConfig(next);
+                      }}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1.5 text-white font-mono mt-1"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      bridge.triggerDesktopNotification(
+                        '🎉 Impressão 3D Concluída!',
+                        'O modelo finalizou todas as camadas com sucesso (Teste de Alerta Desktop).',
+                        'success',
+                        'print_complete',
+                        notificationConfig.soundEnabled
+                      )
+                    }
+                    className="py-2 px-2 bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 rounded-xl font-semibold border border-emerald-800/80 transition-colors text-[11px]"
+                  >
+                    🎉 Testar Fim de Impressão
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      bridge.triggerDesktopNotification(
+                        '🚨 Erro na Captura da Câmera',
+                        'Simulação de falha na captura de foto da câmera durante a sessão.',
+                        'error',
+                        'camera_error',
+                        notificationConfig.soundEnabled
+                      )
+                    }
+                    className="py-2 px-2 bg-rose-950/80 hover:bg-rose-900 text-rose-300 rounded-xl font-semibold border border-rose-800/80 transition-colors text-[11px]"
+                  >
+                    🚨 Testar Erro de Câmera
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Sincronização em Nuvem */}

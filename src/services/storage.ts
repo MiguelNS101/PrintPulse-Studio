@@ -1,4 +1,4 @@
-import { CameraConfig, AdbConfig, PrinterConfig, CloudConfig } from '../types';
+import { CameraConfig, AdbConfig, PrinterConfig, CloudConfig, NotificationConfig } from '../types';
 
 export const STORAGE_KEYS = {
   CAMERAS: 'printpulse_cameras',
@@ -7,6 +7,7 @@ export const STORAGE_KEYS = {
   PRINTER_CONFIG: 'printpulse_printer_config',
   BASE_OUTPUT_DIR: 'printpulse_base_output_dir',
   CLOUD_CONFIG: 'printpulse_cloud_config',
+  NOTIFICATION_CONFIG: 'printpulse_notification_config',
   LAST_SAVED: 'printpulse_last_saved',
 } as const;
 
@@ -16,6 +17,7 @@ export interface AppStoredConfig {
   printerConfig?: PrinterConfig;
   baseOutputDir?: string;
   cloudConfig?: CloudConfig;
+  notificationConfig?: NotificationConfig;
   lastSavedAt?: string;
 }
 
@@ -219,6 +221,36 @@ export class ConfigStorage {
       }
     } catch (e) {
       console.warn('Falha ao carregar nuvem do localStorage:', e);
+    }
+    return defaultConfig;
+  }
+
+  /**
+   * Salva configurações de Notificações Desktop
+   */
+  public static saveNotificationConfig(config: NotificationConfig): void {
+    try {
+      localStorage.setItem(STORAGE_KEYS.NOTIFICATION_CONFIG, JSON.stringify(config));
+      this.touchLastSaved();
+    } catch (e) {
+      console.warn('Falha ao salvar notificações no localStorage:', e);
+    }
+  }
+
+  /**
+   * Carrega configurações de Notificações Desktop
+   */
+  public static loadNotificationConfig(defaultConfig: NotificationConfig): NotificationConfig {
+    try {
+      const data = localStorage.getItem(STORAGE_KEYS.NOTIFICATION_CONFIG);
+      if (data) {
+        return {
+          ...defaultConfig,
+          ...JSON.parse(data),
+        };
+      }
+    } catch (e) {
+      console.warn('Falha ao carregar notificações do localStorage:', e);
     }
     return defaultConfig;
   }

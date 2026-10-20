@@ -4,8 +4,20 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use tauri::{AppHandle, Emitter};
 use tokio::process::Child;
 use crate::process_utils::create_async_command;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderProgressPayload {
+    pub percent: f32,
+    pub current_frame: u32,
+    pub total_frames: u32,
+    pub fps: f32,
+    pub speed: String,
+    pub status: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,15 +101,43 @@ pub struct VideoIntegrityResult {
 pub struct FfmpegManager;
 
 impl FfmpegManager {
-    /// Inicia gravação contínua de vídeo bruto em tempo real via pipe de frames (compatível com câmera única RTSP e USB WebView2)
+    /// Inicia gravação contínua de vídeo bruto em tempo real (-c copy para RTSP ou via pipe para câmeras USB)
     pub fn start_continuous_recording(
         camera_id: &str,
         source: &str,
-        _is_rtsp: bool,
+        is_rtsp: bool,
         output_file: &Path,
     ) -> Result<Child, String> {
         if let Some(parent) = output_file.parent() {
             let _ = std::fs::create_dir_all(parent);
+        }
+
+        // Se for câmera IP (RTSP), grava direto do fluxo de rede usando stream copy (0% CPU, 0% perda de qualidade, container MP4 íntegro)
+        if is_rtsp {
+            let (clean_url, transport) = crate::camera::CameraManager::parse_rtsp_url_and_transport(source);
+            let mut cmd = create_async_command("ffmpeg");
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            cmd.args([
+                "-hide_banner",
+                "-y",
+                "-rtsp_transport", transport,
+                "-i", &clean_url,
+                "-c:v", "copy",
+                "-an",
+                "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                output_file.to_str().unwrap_or("recording.mp4"),
+            ]);
+
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("Falha ao iniciar processo de gravação contínua FFmpeg RTSP: {}", e))?;
+            crate::process_utils::register_child_pid(child.id());
+            log::info!("[FFmpeg Continuous Rec] Gravando stream RTSP nativo direto para {}", output_file.display());
+            return Ok(child);
         }
 
         let mut cmd = create_async_command("ffmpeg");
@@ -131,7 +171,6 @@ impl FfmpegManager {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
             let cam_id_owned = camera_id.to_string();
             let (clean_url, _) = crate::camera::CameraManager::parse_rtsp_url_and_transport(source);
-            let source_owned = source.to_string();
 
             tokio::spawn(async move {
                 use tokio::io::AsyncWriteExt;
@@ -140,40 +179,21 @@ impl FfmpegManager {
                     crate::camera::CameraManager::register_video_writer(clean_url.clone(), tx).await;
                 }
 
-                let mut last_frame: Option<Vec<u8>> = crate::camera::CameraManager::get_cached_rtsp_frame(&cam_id_owned)
-                    .await
-                    .or(crate::camera::CameraManager::get_cached_rtsp_frame(&source_owned).await);
-
-                if let Some(ref initial) = last_frame {
-                    let _ = stdin_pipe.write_all(initial).await;
-                    let _ = stdin_pipe.flush().await;
-                }
-
                 loop {
-                    match tokio::time::timeout(std::time::Duration::from_millis(250), rx.recv()).await {
+                    match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
                         Ok(Some(frame_bytes)) => {
                             if stdin_pipe.write_all(&frame_bytes).await.is_err() {
                                 break;
                             }
-                            last_frame = Some(frame_bytes);
                         }
                         Ok(None) => {
                             // Canal encerrado pelo stop_session
                             break;
                         }
                         Err(_) => {
-                            // Mantém fluxo contínuo usando o frame mais recente do cache
-                            if let Some(cached) = crate::camera::CameraManager::get_cached_rtsp_frame(&cam_id_owned)
-                                .await
-                                .or(crate::camera::CameraManager::get_cached_rtsp_frame(&source_owned).await)
-                            {
-                                last_frame = Some(cached);
-                            }
-                            if let Some(ref f) = last_frame {
-                                if stdin_pipe.write_all(f).await.is_err() {
-                                    break;
-                                }
-                            }
+                            // Timeout: se não há novos frames reais chegando, NÃO grava duplicatas do frame anterior!
+                            // Isso impede que sejam gravadas dezenas de milhares de frames repetidos (criando arquivos de 16GB travados).
+                            continue;
                         }
                     }
                 }
@@ -567,8 +587,8 @@ impl FfmpegManager {
         }
     }
 
-    /// Renderiza o timelapse final ou vídeo contínuo com suporte a Vídeo Único, Grid Lado a Lado, PiP e Mosaico 2x2
-    pub async fn render_timelapse(req: TimelapseRenderRequest) -> Result<String, String> {
+    /// Renderiza o timelapse final com controle de memória (threads limitadas, sem leak de RAM) e progresso em tempo real
+    pub async fn render_timelapse(app: Option<AppHandle>, req: TimelapseRenderRequest) -> Result<String, String> {
         let session_dir = Self::resolve_path(&req.session_path);
         if !session_dir.exists() {
             let _ = tokio::fs::create_dir_all(&session_dir).await;
@@ -647,9 +667,21 @@ impl FfmpegManager {
                     .replace(',', "\\,")
                     .replace('\\', "/");
 
+                // No Windows, especifica fontfile direto para evitar que o libfontconfig trave buscando fontes no C:
+                #[cfg(target_os = "windows")]
+                let font_spec = if Path::new("C:/Windows/Fonts/arial.ttf").exists() {
+                    "fontfile='C\\:/Windows/Fonts/arial.ttf':"
+                } else if Path::new("C:/Windows/Fonts/segoeui.ttf").exists() {
+                    "fontfile='C\\:/Windows/Fonts/segoeui.ttf':"
+                } else {
+                    ""
+                };
+                #[cfg(not(target_os = "windows"))]
+                let font_spec = "";
+
                 format!(
-                    ",drawtext=font='Arial':text='{}':fontcolor=white@0.85:fontsize=24:box=1:boxcolor=black@0.5:boxborderw=8:{}",
-                    safe_text, pos
+                    ",drawtext={}text='{}':fontcolor=white@0.85:fontsize=24:box=1:boxcolor=black@0.5:boxborderw=8:{}",
+                    font_spec, safe_text, pos
                 )
             } else {
                 String::new()
@@ -703,11 +735,12 @@ impl FfmpegManager {
                     cmd.args([
                         "-hide_banner",
                         "-y",
+                        "-threads", "4",
                         "-i", &raw_in_arg,
                         "-vf", &vf,
                         "-c:v", &req.codec,
                         "-crf", &req.crf.to_string(),
-                        "-preset", "medium",
+                        "-preset", "faster",
                         "-pix_fmt", "yuv420p",
                         "-movflags", "+faststart",
                         &output_arg,
@@ -726,8 +759,10 @@ impl FfmpegManager {
 
         // Coleta todas as pastas de fotos solicitadas que realmente possuem frames válidos
         let mut valid_concat_files: Vec<PathBuf> = Vec::new();
+        let mut total_frames: u32 = 0;
         for (idx, folder) in req.camera_folders.iter().enumerate() {
-            if let Ok((concat_path, _count)) = Self::build_concat_file_for_folder(&session_dir, folder, req.fps, idx).await {
+            if let Ok((concat_path, count)) = Self::build_concat_file_for_folder(&session_dir, folder, req.fps, idx).await {
+                total_frames = total_frames.max(count as u32);
                 valid_concat_files.push(concat_path);
             }
         }
@@ -740,7 +775,8 @@ impl FfmpegManager {
                     let p = entry.path();
                     let fname = entry.file_name().to_string_lossy().to_string();
                     if p.is_dir() && fname.starts_with("fotos_") {
-                        if let Ok((concat_path, _)) = Self::build_concat_file_for_folder(&session_dir, &fname, req.fps, f_idx).await {
+                        if let Ok((concat_path, count)) = Self::build_concat_file_for_folder(&session_dir, &fname, req.fps, f_idx).await {
+                            total_frames = total_frames.max(count as u32);
                             valid_concat_files.push(concat_path);
                             f_idx += 1;
                             if matches!(req.layout, CompositionLayout::Individual) {
@@ -759,16 +795,28 @@ impl FfmpegManager {
             ));
         }
 
+        // Emite progresso inicial de 0%
+        if let Some(ref a) = app {
+            let _ = a.emit("timelapse-render-progress", RenderProgressPayload {
+                percent: 0.0,
+                current_frame: 0,
+                total_frames,
+                fps: 0.0,
+                speed: "0x".into(),
+                status: "starting".into(),
+            });
+        }
+
         let effective_layout = if valid_concat_files.len() < 2 {
             "individual"
         } else {
             req.layout.as_str()
         };
 
-        // 3 níveis de resiliência:
-        // 0 = Com marca d'água + conversão explícita de range (in_range=pc:out_range=tv) + pad
-        // 1 = Sem marca d'água + conversão explícita de range + pad
-        // 2 = Escala direta ultra-compatível (scale=W:H,format=yuv420p,setsar=1) sem pad/drawtext
+        // Níveis de resiliência:
+        // 0 = Com marca d'água + conversão de range + pad
+        // 1 = Sem marca d'água + conversão de range + pad
+        // 2 = Escala direta ultra-compatível sem pad/drawtext
         let modes: Vec<u8> = if watermark_filter.is_empty() {
             vec![1, 2]
         } else {
@@ -798,13 +846,8 @@ impl FfmpegManager {
             };
 
             let add_concat_input = |cmd: &mut tokio::process::Command, c_path: &Path| {
-                // Usa barras normais (/) no caminho do concat.txt para que ff_make_absolute_url resolva a pasta base sem precisar de current_dir
                 let norm_concat = c_path.to_string_lossy().replace('\\', "/");
-                if mode < 2 {
-                    cmd.args(["-reinit_filter", "0", "-f", "concat", "-safe", "0", "-i", &norm_concat]);
-                } else {
-                    cmd.args(["-f", "concat", "-safe", "0", "-i", &norm_concat]);
-                }
+                cmd.args(["-f", "concat", "-safe", "0", "-i", &norm_concat]);
             };
 
             match effective_layout {
@@ -875,13 +918,14 @@ impl FfmpegManager {
             }
 
             cmd.args([
+                "-threads", "4",
                 "-r", &req.fps.to_string(),
                 "-c:v", &req.codec,
                 "-crf", &req.crf.to_string(),
-                "-preset", "medium",
+                "-preset", "faster",
                 "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart",
-                "-threads", "0",
+                "-progress", "pipe:1",
             ]);
 
             if let Some(start) = req.filters.trim_start_sec {
@@ -898,15 +942,99 @@ impl FfmpegManager {
 
             cmd.arg(&output_arg);
 
-            let output = cmd.output().await.map_err(|e| format!("Erro ao executar FFmpeg render: {}", e))?;
-            if output.status.success() {
-                for c_file in &valid_concat_files {
-                    let _ = tokio::fs::remove_file(c_file).await;
+            let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+                Ok(c) => c,
+                Err(e) => return Err(format!("Erro ao disparar processo FFmpeg render: {}", e)),
+            };
+
+            crate::process_utils::register_child_pid(child.id());
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let app_clone = app.clone();
+            let total_f = total_frames;
+
+            let progress_task = tokio::spawn(async move {
+                if let Some(out_pipe) = stdout {
+                    use tokio::io::AsyncBufReadExt;
+                    let mut reader = tokio::io::BufReader::new(out_pipe).lines();
+                    let mut cur_frame = 0u32;
+                    let mut cur_fps = 0.0f32;
+                    let mut cur_speed = "1.0x".to_string();
+
+                    while let Ok(Some(line)) = reader.next_line().await {
+                        let trimmed = line.trim();
+                        if let Some(val) = trimmed.strip_prefix("frame=") {
+                            if let Ok(f) = val.trim().parse::<u32>() {
+                                cur_frame = f;
+                            }
+                        } else if let Some(val) = trimmed.strip_prefix("fps=") {
+                            if let Ok(fp) = val.trim().parse::<f32>() {
+                                cur_fps = fp;
+                            }
+                        } else if let Some(val) = trimmed.strip_prefix("speed=") {
+                            cur_speed = val.trim().to_string();
+                        } else if trimmed == "progress=continue" || trimmed == "progress=end" {
+                            let pct = if total_f > 0 {
+                                ((cur_frame as f32 / total_f as f32) * 100.0).min(99.0)
+                            } else {
+                                50.0
+                            };
+                            if let Some(ref a) = app_clone {
+                                let _ = a.emit("timelapse-render-progress", RenderProgressPayload {
+                                    percent: pct,
+                                    current_frame: cur_frame,
+                                    total_frames: total_f,
+                                    fps: cur_fps,
+                                    speed: cur_speed.clone(),
+                                    status: "rendering".into(),
+                                });
+                            }
+                        }
+                    }
                 }
-                return Ok(output_path.to_string_lossy().to_string());
+            });
+
+            let stderr_task = tokio::spawn(async move {
+                let mut err_msg = String::new();
+                if let Some(err_pipe) = stderr {
+                    use tokio::io::AsyncBufReadExt;
+                    let mut reader = tokio::io::BufReader::new(err_pipe).lines();
+                    while let Ok(Some(line)) = reader.next_line().await {
+                        err_msg.push_str(&line);
+                        err_msg.push('\n');
+                    }
+                }
+                err_msg
+            });
+
+            let status_res = child.wait().await;
+            let _ = progress_task.await;
+            let err_output = stderr_task.await.unwrap_or_default();
+            crate::process_utils::unregister_child_pid(child.id());
+
+            if let Ok(status) = status_res {
+                if status.success() && output_path.exists() {
+                    for c_file in &valid_concat_files {
+                        let _ = tokio::fs::remove_file(c_file).await;
+                    }
+                    if let Some(ref a) = app {
+                        let _ = a.emit("timelapse-render-progress", RenderProgressPayload {
+                            percent: 100.0,
+                            current_frame: total_frames,
+                            total_frames,
+                            fps: 0.0,
+                            speed: "1.0x".into(),
+                            status: "completed".into(),
+                        });
+                    }
+                    return Ok(output_path.to_string_lossy().to_string());
+                } else {
+                    last_err = err_output;
+                    log::warn!("Tentativa de render FFmpeg (modo {}) falhou: {}", mode, last_err);
+                }
             } else {
-                last_err = String::from_utf8_lossy(&output.stderr).to_string();
-                log::warn!("Tentativa de render FFmpeg (modo {}) falhou: {}", mode, last_err);
+                last_err = err_output;
             }
         }
 

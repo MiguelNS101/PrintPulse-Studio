@@ -258,6 +258,7 @@ impl CameraManager {
     /// Inicia o streaming contínuo de uma câmera RTSP convertendo para frames JPEG e emitindo via Tauri Event
     pub fn start_rtsp_preview_worker(
         app: AppHandle,
+        state: std::sync::Arc<crate::state::AppState>,
         camera_id: String,
         rtsp_url: String,
     ) -> Result<tokio::process::Child, String> {
@@ -325,6 +326,7 @@ impl CameraManager {
         if let Some(err_pipe) = stderr {
             let cam_id_err = camera_id.clone();
             let app_err = app.clone();
+            let state_err = state.clone();
             tokio::spawn(async move {
                 use tokio::io::AsyncBufReadExt;
                 let mut err_reader = tokio::io::BufReader::new(err_pipe).lines();
@@ -354,6 +356,26 @@ impl CameraManager {
                         };
                         let _ = app_err.emit(&format!("rtsp-error-{}", cam_id_err), &friendly);
                         log::warn!("[FFmpeg RTSP {}] {}", cam_id_err, line);
+
+                        if state_err.is_session_active.load(std::sync::atomic::Ordering::SeqCst) {
+                            let cam_name = {
+                                let cams = state_err.cameras.read().await;
+                                cams.get(&cam_id_err)
+                                    .map(|c| c.name.clone())
+                                    .unwrap_or_else(|| cam_id_err.clone())
+                            };
+                            let dedupe = format!("rtsp_stream_err_{}", cam_id_err);
+                            crate::notifications::NotificationsManager::notify(
+                                Some(&app_err),
+                                &state_err,
+                                "🚨 Erro no Stream da Câmera RTSP",
+                                &format!("A câmera '{}' apresentou falha de comunicação durante a sessão: {}", cam_name, friendly),
+                                "error",
+                                "camera_error",
+                                Some(&dedupe),
+                            )
+                            .await;
+                        }
                     }
                 }
             });

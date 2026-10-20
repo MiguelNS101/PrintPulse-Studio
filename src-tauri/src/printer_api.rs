@@ -15,33 +15,53 @@ pub enum PrinterBrand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PrinterConfig {
     pub id: String,
     pub name: String,
     pub brand: PrinterBrand,
+    #[serde(alias = "host_address")]
     pub host_address: String, // ex: "192.168.1.180" ou "http://192.168.1.180"
     pub port: u16,            // Bambu: 8883/80, PrusaLink: 80/443, Moonraker: 7125, OctoPrint: 5000
+    #[serde(default, alias = "api_key")]
     pub api_key: Option<String>,
+    #[serde(default, alias = "access_code")]
     pub access_code: Option<String>, // Código de acesso LAN da Bambu Lab
+    #[serde(default, alias = "serial_number")]
     pub serial_number: Option<String>,
+    #[serde(default, alias = "is_connected")]
     pub is_connected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PrinterTelemetry {
     pub state: String, // "PRINTING", "PAUSED", "IDLE", "FINISHED", "ERROR"
+    #[serde(alias = "print_progress")]
     pub print_progress: f32, // 0.0 a 100.0%
+    #[serde(alias = "current_layer")]
     pub current_layer: u32,
+    #[serde(alias = "total_layers")]
     pub total_layers: u32,
+    #[serde(alias = "nozzle_temp")]
     pub nozzle_temp: f32,
+    #[serde(alias = "nozzle_target")]
     pub nozzle_target: f32,
+    #[serde(alias = "bed_temp")]
     pub bed_temp: f32,
+    #[serde(alias = "bed_target")]
     pub bed_target: f32,
+    #[serde(default, alias = "chamber_temp")]
     pub chamber_temp: Option<f32>,
+    #[serde(alias = "print_speed_pct")]
     pub print_speed_pct: u32,
+    #[serde(alias = "remaining_time_seconds")]
     pub remaining_time_seconds: u32,
+    #[serde(alias = "current_file")]
     pub current_file: String,
+    #[serde(alias = "filament_type")]
     pub filament_type: String,
+    #[serde(alias = "light_on")]
     pub light_on: bool,
 }
 

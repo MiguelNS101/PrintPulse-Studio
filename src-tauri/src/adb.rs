@@ -379,18 +379,21 @@ impl AdbManager {
 
                 match Self::list_remote_files_multi(&active_dirs, current_serial.as_deref()).await {
                     Ok(current_files) => {
-                        for (dir_path, filename) in current_files {
-                            let already_seen = {
-                                let seen = state.seen_adb_photos.lock().await;
-                                seen.contains(&filename)
-                            };
-
-                            if already_seen {
-                                // Como as fotos vêm ordenadas por data decrescente (ls -t -1),
-                                // podemos passar para a próxima verificação
-                                break;
+                        // Filtra apenas fotos que ainda não foram catalogadas/importadas
+                        let mut new_unseen = Vec::new();
+                        {
+                            let seen = state.seen_adb_photos.lock().await;
+                            for item in current_files {
+                                if !seen.contains(&item.1) {
+                                    new_unseen.push(item);
+                                }
                             }
+                        }
 
+                        // Se mais de uma foto foi detectada (ex: lote ou reconexão), processa em ordem cronológica (antigas primeiro)
+                        new_unseen.reverse();
+
+                        for (dir_path, filename) in new_unseen {
                             log::info!("📸 NOVA FOTO DETECTADA DO CELULAR: {}/{}", dir_path, filename);
 
                             // Descobre onde salvar (sessão ativa ou pasta de testes)
@@ -431,30 +434,50 @@ impl AdbManager {
 
                                                 let app_clone = app_h.clone();
                                                 let cam_clone = cam.clone();
+                                                let state_inner = state_c.clone();
                                                 tokio::spawn(async move {
-                                                    if let Ok(()) = crate::ffmpeg::FfmpegManager::capture_snapshot_frame(&cam_clone.id, &cam_clone.source, is_rtsp, &snapshot_file).await {
-                                                        if let Ok(meta) = tokio::fs::metadata(&snapshot_file).await {
-                                                            let size = meta.len();
-                                                            let preview_url = if size > 0 && size < 2_000_000 {
-                                                                tokio::fs::read(&snapshot_file).await.ok().map(|b| {
-                                                                    use base64::prelude::*;
-                                                                    format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&b))
-                                                                })
-                                                            } else {
-                                                                None
-                                                            };
-                                                            let cam_evt = crate::commands::CameraPhotoEvent {
-                                                                camera_id: cam_clone.id.clone(),
-                                                                camera_name: cam_clone.name.clone(),
-                                                                filename: c_filename,
-                                                                local_path: snapshot_file.to_string_lossy().to_string(),
-                                                                timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
-                                                                snapshot_index: current_idx,
-                                                                size_bytes: size,
-                                                                preview_url,
-                                                            };
-                                                            let _ = app_clone.emit("camera-new-photo", &cam_evt);
-                                                            log::info!("📸 Foto sincronizada gravada para câmera {}: {}", cam_clone.name, snapshot_file.display());
+                                                    match crate::ffmpeg::FfmpegManager::capture_snapshot_frame(&cam_clone.id, &cam_clone.source, is_rtsp, &snapshot_file).await {
+                                                        Ok(()) => {
+                                                            if let Ok(meta) = tokio::fs::metadata(&snapshot_file).await {
+                                                                let size = meta.len();
+                                                                let preview_url = if size > 0 && size < 2_000_000 {
+                                                                    tokio::fs::read(&snapshot_file).await.ok().map(|b| {
+                                                                        use base64::prelude::*;
+                                                                        format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&b))
+                                                                    })
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                let cam_evt = crate::commands::CameraPhotoEvent {
+                                                                    camera_id: cam_clone.id.clone(),
+                                                                    camera_name: cam_clone.name.clone(),
+                                                                    filename: c_filename,
+                                                                    local_path: snapshot_file.to_string_lossy().to_string(),
+                                                                    timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+                                                                    snapshot_index: current_idx,
+                                                                    size_bytes: size,
+                                                                    preview_url,
+                                                                };
+                                                                let _ = app_clone.emit("camera-new-photo", &cam_evt);
+                                                                log::info!("📸 Foto sincronizada gravada para câmera {}: {}", cam_clone.name, snapshot_file.display());
+                                                            }
+                                                        }
+                                                        Err(err) => {
+                                                            log::error!("Falha na captura de foto da câmera {}: {}", cam_clone.name, err);
+                                                            let dedupe = format!("cam_snap_err_{}", cam_clone.id);
+                                                            crate::notifications::NotificationsManager::notify(
+                                                                Some(&app_clone),
+                                                                &state_inner,
+                                                                "🚨 Erro na Captura da Câmera",
+                                                                &format!(
+                                                                    "Falha ao capturar foto da câmera '{}' no disparo #{}: {}",
+                                                                    cam_clone.name, current_idx, err
+                                                                ),
+                                                                "error",
+                                                                "camera_error",
+                                                                Some(&dedupe),
+                                                            )
+                                                            .await;
                                                         }
                                                     }
                                                 });
@@ -464,8 +487,8 @@ impl AdbManager {
                                 }
                             }
 
-                            // Aguarda apenas 80ms para o flush de escrita do app de câmera no Android para sincronia rápida
-                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            // Aguarda 200ms para permitir que o encoder JPEG/HDR da câmera do Android finalize a escrita em disco
+                            tokio::time::sleep(Duration::from_millis(200)).await;
 
                             let clean_name = std::path::Path::new(&filename)
                                 .file_stem()
@@ -485,24 +508,46 @@ impl AdbManager {
 
                             match pull_res {
                                 Ok(res) if res.status.success() => {
-                                    let size_bytes = tokio::fs::metadata(&tmp_path)
-                                        .await
-                                        .map(|m| m.len())
-                                        .unwrap_or(0);
+                                    let mut is_valid_image = false;
+                                    let mut file_bytes = Vec::new();
 
-                                    if size_bytes > 1000 {
+                                    if let Ok(bytes) = tokio::fs::read(&tmp_path).await {
+                                        file_bytes = bytes;
+                                        let len = file_bytes.len();
+                                        // Mínimo de 4KB para uma foto real do celular
+                                        if len > 4096 {
+                                            let lower = filename.to_lowercase();
+                                            if lower.ends_with(".png") {
+                                                // PNG deve terminar com o chunk IEND (0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82)
+                                                is_valid_image = len >= 8 && &file_bytes[len - 4..] == b"IEND" || &file_bytes[len - 8..len - 4] == b"IEND";
+                                            } else {
+                                                // JPEG padrão: deve começar com SOI (0xFF, 0xD8) e terminar com EOI (0xFF, 0xD9)
+                                                // Alguns firmwares adicionam até 4 bytes de padding nulo no final
+                                                let has_soi = file_bytes[0] == 0xFF && file_bytes[1] == 0xD8;
+                                                let mut has_eoi = false;
+                                                for i in 1..=8.min(len) {
+                                                    if file_bytes[len - i] == 0xD9 && file_bytes[len - i - 1] == 0xFF {
+                                                        has_eoi = true;
+                                                        break;
+                                                    }
+                                                }
+                                                is_valid_image = has_soi && has_eoi;
+                                            }
+                                        }
+                                    }
+
+                                    if is_valid_image {
+                                        let size_bytes = file_bytes.len() as u64;
+
                                         // Renomeia o arquivo temporário para o destino final
                                         let _ = tokio::fs::rename(&tmp_path, &local_target_path).await;
 
-                                        // Marca como vista
+                                        // Marca como vista SOMENTE se o arquivo for 100% completo e íntegro
                                         state.seen_adb_photos.lock().await.insert(filename.clone());
 
-                                        let preview_url = match tokio::fs::read(&local_target_path).await {
-                                            Ok(bytes) => {
-                                                use base64::prelude::*;
-                                                Some(format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&bytes)))
-                                            }
-                                            Err(_) => None,
+                                        let preview_url = {
+                                            use base64::prelude::*;
+                                            Some(format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&file_bytes)))
                                         };
 
                                         let event = AdbPhotoEvent {
@@ -518,24 +563,68 @@ impl AdbManager {
                                         let _ = app_handle.emit("adb-new-photo", &event);
                                         log::info!("Foto do celular importada com sucesso: {} ({} KB) [Snapshot #{}]", filename, size_bytes / 1024, current_idx);
                                     } else {
-                                        // Arquivo ainda está sendo salvo pelo celular (0 bytes ou incompleto), remove tmp e tenta novamente no próximo ciclo
+                                        // Arquivo ainda está sendo salvo pelo aplicativo de câmera do celular (gravando buffers no flash).
+                                        // Remove o tmp e NÃO marca como vista — será puxado completamente no próximo ciclo sem perda de fotos!
                                         let _ = tokio::fs::remove_file(&tmp_path).await;
-                                        log::debug!("Foto {} ainda em gravação no celular ({} bytes), aguardando próximo ciclo.", filename, size_bytes);
+                                        log::info!("Foto {} ainda em gravação no celular (incompleta ou gravando), tentará novamente no próximo ciclo.", filename);
                                     }
                                 }
                                 Ok(res) => {
                                     let _ = tokio::fs::remove_file(&tmp_path).await;
-                                    log::warn!("Falha no adb pull de {}: {}", filename, String::from_utf8_lossy(&res.stderr));
+                                    let err_txt = String::from_utf8_lossy(&res.stderr).to_string();
+                                    log::warn!("Falha temporária no adb pull de {}: {}. Tentará no próximo ciclo.", filename, err_txt);
+                                    if state.is_session_active.load(Ordering::SeqCst) {
+                                        crate::notifications::NotificationsManager::notify(
+                                            Some(&app_handle),
+                                            &state,
+                                            "🚨 Erro na Captura ADB (Celular)",
+                                            &format!(
+                                                "Falha ao transferir a foto '{}' do celular via ADB: {}. Verifique a conexão USB/Wi-Fi.",
+                                                filename,
+                                                err_txt.trim()
+                                            ),
+                                            "error",
+                                            "adb_error",
+                                            Some("adb_pull_failure"),
+                                        )
+                                        .await;
+                                    }
                                 }
                                 Err(e) => {
                                     let _ = tokio::fs::remove_file(&tmp_path).await;
-                                    log::warn!("Erro de execução no adb pull: {}", e);
+                                    if state.is_session_active.load(Ordering::SeqCst) {
+                                        crate::notifications::NotificationsManager::notify(
+                                            Some(&app_handle),
+                                            &state,
+                                            "🚨 Erro de Execução ADB",
+                                            &format!("Não foi possível executar adb pull para '{}': {}", filename, e),
+                                            "error",
+                                            "adb_error",
+                                            Some("adb_exec_failure"),
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
                         }
                     }
                     Err(e) => {
                         log::debug!("Erro no polling ADB: {}", e);
+                        if state.is_session_active.load(Ordering::SeqCst) {
+                            crate::notifications::NotificationsManager::notify(
+                                Some(&app_handle),
+                                &state,
+                                "🚨 Perda de Conexão ADB (Celular)",
+                                &format!(
+                                    "A comunicação com o celular Android falhou durante a sessão ativa: {}. Verifique o cabo USB ou a rede Wi-Fi.",
+                                    e
+                                ),
+                                "error",
+                                "adb_error",
+                                Some("adb_polling_connection_lost"),
+                            )
+                            .await;
+                        }
                     }
                 }
 
@@ -555,6 +644,7 @@ impl AdbManager {
     pub async fn list_remote_files_multi(paths: &[String], serial: Option<&str>) -> Result<Vec<(String, String)>, String> {
         let mut results = Vec::new();
         let mut checked = HashSet::new();
+        let mut fatal_adb_err: Option<String> = None;
 
         for p in paths {
             let p_clean = p.trim().trim_end_matches('/');
@@ -568,30 +658,54 @@ impl AdbManager {
                 .output()
                 .await;
 
-            if let Ok(out) = output {
-                if out.status.success() {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    for line in stdout.lines() {
-                        let f = line.trim();
-                        if !f.is_empty()
-                            && !f.contains("No such file")
-                            && !f.contains("Permission denied")
-                            && !f.contains("not found")
-                            && !f.ends_with(".tmp")
-                            && !f.starts_with(".pending")
-                        {
-                            let lower = f.to_lowercase();
-                            if lower.ends_with(".jpg")
-                                || lower.ends_with(".jpeg")
-                                || lower.ends_with(".png")
-                                || lower.ends_with(".webp")
-                                || lower.ends_with(".dng")
+            match output {
+                Ok(out) => {
+                    if out.status.success() {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        for line in stdout.lines() {
+                            let f = line.trim();
+                            if !f.is_empty()
+                                && !f.contains("No such file")
+                                && !f.contains("Permission denied")
+                                && !f.contains("not found")
+                                && !f.ends_with(".tmp")
+                                && !f.starts_with(".pending")
                             {
-                                results.push((p_clean.to_string(), f.to_string()));
+                                let lower = f.to_lowercase();
+                                if lower.ends_with(".jpg")
+                                    || lower.ends_with(".jpeg")
+                                    || lower.ends_with(".png")
+                                    || lower.ends_with(".webp")
+                                    || lower.ends_with(".dng")
+                                {
+                                    results.push((p_clean.to_string(), f.to_string()));
+                                }
                             }
+                        }
+                    } else {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let lower_err = stderr.to_lowercase();
+                        if lower_err.contains("no devices")
+                            || lower_err.contains("device offline")
+                            || lower_err.contains("device not found")
+                            || lower_err.contains("unauthorized")
+                            || lower_err.contains("closed")
+                        {
+                            fatal_adb_err = Some(stderr);
+                            break;
                         }
                     }
                 }
+                Err(e) => {
+                    fatal_adb_err = Some(format!("Falha ao executar adb: {}", e));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = fatal_adb_err {
+            if results.is_empty() {
+                return Err(err);
             }
         }
 

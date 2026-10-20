@@ -8,6 +8,7 @@ mod camera;
 mod cloud_storage;
 mod commands;
 mod ffmpeg;
+mod notifications;
 mod printer_api;
 mod process_utils;
 mod state;
@@ -23,9 +24,17 @@ fn main() {
 
     let app_state = Arc::new(AppState::new());
     let lifecycle_state = app_state.clone();
+    let setup_state = app_state.clone();
 
     tauri::Builder::default()
         .manage(app_state.clone())
+        .setup(move |app| {
+            notifications::NotificationsManager::start_background_monitor(
+                app.handle().clone(),
+                setup_state.clone(),
+            );
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::scan_usb_cameras,
             commands::test_rtsp_camera,
@@ -56,6 +65,11 @@ fn main() {
             commands::open_folder_in_os,
             commands::delete_project,
             commands::pick_output_folder,
+            commands::get_notification_config,
+            commands::save_notification_config,
+            commands::get_notification_history,
+            commands::clear_notification_history,
+            commands::trigger_desktop_notification,
         ])
         // Hook de segurança de Ciclo de Vida: encerra todos os processos filhos (FFmpeg/ADB) e fecha o processo principal ao fechar a janela
         .on_window_event(move |_window, event| {

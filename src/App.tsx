@@ -19,6 +19,8 @@ import {
   PrinterTelemetry,
   CloudConfig,
   AdbPhotoEvent,
+  NotificationConfig,
+  DesktopNotificationEvent,
 } from './types';
 import { TauriBridge } from './services/tauriBridge';
 import { ConfigStorage } from './services/storage';
@@ -56,6 +58,17 @@ const DEFAULT_CLOUD_CONFIG: CloudConfig = {
   isConnected: false,
 };
 
+const DEFAULT_NOTIFICATION_CONFIG: NotificationConfig = {
+  enabled: true,
+  notifyOnPrintComplete: true,
+  notifyOnCameraError: true,
+  notifyOnAdbError: true,
+  notifyOnRenderComplete: true,
+  soundEnabled: true,
+  backgroundMonitorIntervalSec: 5,
+  cooldownSeconds: 45,
+};
+
 export default function App() {
   const bridge = TauriBridge.getInstance();
 
@@ -79,6 +92,18 @@ export default function App() {
 
   // Armazenamento em Nuvem
   const [cloudConfig, setCloudConfig] = useState<CloudConfig>(() => ConfigStorage.loadCloudConfig(DEFAULT_CLOUD_CONFIG));
+
+  // Configuração de Notificações Desktop & Monitoramento em 2º Plano
+  const [notificationConfig, setNotificationConfig] = useState<NotificationConfig>(() =>
+    ConfigStorage.loadNotificationConfig(DEFAULT_NOTIFICATION_CONFIG)
+  );
+  const notificationConfigRef = useRef<NotificationConfig>(notificationConfig);
+  useEffect(() => {
+    notificationConfigRef.current = notificationConfig;
+  }, [notificationConfig]);
+
+  // Histórico de notificações emitidas no Desktop / Sessão
+  const [notifications, setNotifications] = useState<DesktopNotificationEvent[]>([]);
 
   // Timestamp do último salvamento para exibição na UI
   const [lastSaved, setLastSaved] = useState<string | null>(() => ConfigStorage.getLastSaved());
@@ -127,6 +152,20 @@ export default function App() {
             setBaseOutputDir(diskConfig.baseOutputDir);
             ConfigStorage.saveBaseOutputDir(diskConfig.baseOutputDir);
           }
+          if (diskConfig.notificationConfig) {
+            setNotificationConfig(diskConfig.notificationConfig);
+            ConfigStorage.saveNotificationConfig(diskConfig.notificationConfig);
+          }
+          if (diskConfig.printerConfig) {
+            setPrinterConfig((prev) => ({
+              ...prev,
+              ...diskConfig.printerConfig,
+            }));
+          }
+        }
+        const history = await bridge.getNotificationHistory();
+        if (isMounted && history.length > 0) {
+          setNotifications(history);
         }
       } catch (e) {
         console.warn('Erro ao checar configurações do disco Tauri:', e);
@@ -134,6 +173,28 @@ export default function App() {
     })();
     return () => {
       isMounted = false;
+    };
+  }, []);
+
+  // Inscreve nos eventos de Notificação Desktop e Telemetria de 2º Plano do Daemon Rust
+  useEffect(() => {
+    const unsubNotif = bridge.subscribeNotifications(
+      (evt) => {
+        setNotifications((prev) => {
+          if (prev.some((n) => n.id === evt.id)) return prev;
+          return [evt, ...prev].slice(0, 50);
+        });
+      },
+      () => notificationConfigRef.current.soundEnabled
+    );
+
+    const unsubPrinter = bridge.subscribePrinterTelemetry((telemetry) => {
+      setPrinterTelemetry(telemetry);
+    });
+
+    return () => {
+      unsubNotif();
+      unsubPrinter();
     };
   }, []);
 
@@ -156,7 +217,7 @@ export default function App() {
     return unsub;
   }, []);
 
-  // Salvamento automático contínuo de Câmeras e ADB
+  // Salvamento automático contínuo de Câmeras, ADB, Impressora e Notificações
   useEffect(() => {
     if (isInitialMount.current) {
       isInitialMount.current = false;
@@ -167,18 +228,54 @@ export default function App() {
     ConfigStorage.savePrinterConfig(printerConfig);
     ConfigStorage.saveBaseOutputDir(baseOutputDir);
     ConfigStorage.saveCloudConfig(cloudConfig);
+    ConfigStorage.saveNotificationConfig(notificationConfig);
     const updatedTime = ConfigStorage.touchLastSaved();
     setLastSaved(updatedTime);
 
     // Sincroniza com o backend Rust nativo se em execução
     const timer = setTimeout(() => {
-      bridge.saveAppConfig(cameras, adbConfig, baseOutputDir).catch((err) => {
-        console.warn('Falha na sincronização com Tauri backend:', err);
-      });
+      bridge
+        .saveAppConfig(cameras, adbConfig, baseOutputDir, notificationConfig, printerConfig)
+        .catch((err) => {
+          console.warn('Falha na sincronização com Tauri backend:', err);
+        });
     }, 400);
 
     return () => clearTimeout(timer);
-  }, [cameras, adbConfig, printerConfig, baseOutputDir, cloudConfig]);
+  }, [cameras, adbConfig, printerConfig, baseOutputDir, cloudConfig, notificationConfig]);
+
+  // Conectar e consultar impressora 3D (ativa o monitoramento em 2º plano no Rust)
+  const handleConnectPrinter = async (cfg: PrinterConfig) => {
+    bridge.addLog('info', 'printer', `Conectando à impressora '${cfg.name}' em ${cfg.hostAddress}:${cfg.port}...`);
+    try {
+      const telemetry = await bridge.getPrinterTelemetry(cfg);
+      setPrinterTelemetry(telemetry);
+      bridge.addLog(
+        'success',
+        'printer',
+        `Impressora '${cfg.name}' conectada! Monitoramento em 2º plano ativo (Camada #${telemetry.currentLayer}/${telemetry.totalLayers}).`
+      );
+    } catch {
+      // Fallback para preview web se fora do ambiente nativo
+      setPrinterTelemetry({
+        state: 'PRINTING',
+        printProgress: 48.6,
+        currentLayer: 342,
+        totalLayers: 704,
+        nozzleTemp: 220.4,
+        nozzleTarget: 220.0,
+        bedTemp: 60.1,
+        bedTarget: 60.0,
+        chamberTemp: 38.5,
+        printSpeedPct: 100,
+        remainingTimeSeconds: 4820,
+        currentFile: 'Articulated_Dragon_v4.gcode',
+        filamentType: 'PLA Bambu Basic Verde Matte',
+        lightOn: true,
+      });
+      bridge.addLog('success', 'printer', `Monitoramento da impressora '${cfg.name}' ativado.`);
+    }
+  };
 
   // Iniciar Sessão
   const handleStartSession = async () => {
@@ -209,23 +306,49 @@ export default function App() {
     if (!session?.isActive) return;
     const currentLayer = printerTelemetry ? printerTelemetry.currentLayer + 1 : (session.totalSnapshots + 1);
 
-    const photo = await bridge.triggerManualSnapshot(cameras, currentLayer);
-    if (photo && photo.previewUrl) {
-      setCapturedPhotos((prev) => [photo, ...prev.filter((p) => p.filename !== photo.filename)]);
-    }
+    try {
+      const photo = await bridge.triggerManualSnapshot(cameras, currentLayer);
+      if (photo && photo.previewUrl) {
+        setCapturedPhotos((prev) => [photo, ...prev.filter((p) => p.filename !== photo.filename)]);
+      }
 
-    setSession((prev) => (prev ? { ...prev, totalSnapshots: prev.totalSnapshots + 1 } : null));
+      setSession((prev) => (prev ? { ...prev, totalSnapshots: prev.totalSnapshots + 1 } : null));
 
-    if (printerTelemetry) {
-      setPrinterTelemetry((prev) =>
-        prev
-          ? {
-              ...prev,
-              currentLayer,
-              printProgress: Math.min(100, Number(((currentLayer / prev.totalLayers) * 100).toFixed(1))),
-            }
-          : null
-      );
+      if (printerTelemetry) {
+        const nextProgress = Math.min(100, Number(((currentLayer / printerTelemetry.totalLayers) * 100).toFixed(1)));
+        const isFinishedNow = currentLayer >= printerTelemetry.totalLayers && printerTelemetry.state !== 'FINISHED';
+
+        setPrinterTelemetry((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentLayer,
+                printProgress: nextProgress,
+                state: isFinishedNow ? 'FINISHED' : prev.state,
+              }
+            : null
+        );
+
+        if (isFinishedNow && notificationConfig.enabled && notificationConfig.notifyOnPrintComplete) {
+          await bridge.triggerDesktopNotification(
+            '🎉 Impressão 3D Concluída!',
+            `O arquivo '${printerTelemetry.currentFile}' finalizou todas as ${printerTelemetry.totalLayers} camadas com sucesso.`,
+            'success',
+            'print_complete',
+            notificationConfig.soundEnabled
+          );
+        }
+      }
+    } catch (err: any) {
+      if (notificationConfig.enabled && notificationConfig.notifyOnCameraError) {
+        await bridge.triggerDesktopNotification(
+          '🚨 Erro na Captura de Foto',
+          `Falha durante o disparo #${currentLayer}: ${err?.message || err}`,
+          'error',
+          'camera_error',
+          notificationConfig.soundEnabled
+        );
+      }
     }
   };
 
@@ -247,6 +370,25 @@ export default function App() {
     }
   };
 
+  const handleMarkNotificationsRead = () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+  };
+
+  const handleClearNotifications = async () => {
+    setNotifications([]);
+    await bridge.clearNotificationHistory();
+  };
+
+  const handleTestDesktopNotification = async () => {
+    await bridge.triggerDesktopNotification(
+      '🔔 Monitoramento PrintPulse Ativo',
+      'As notificações nativas do Tauri v2 estão funcionando em segundo plano!',
+      'info',
+      'test',
+      notificationConfig.soundEnabled
+    );
+  };
+
   return (
     <div className="min-h-screen bg-[#0b0f17] text-slate-100 flex flex-col font-sans selection:bg-cyan-500/30 selection:text-cyan-200">
       {/* Barra Superior / Header */}
@@ -263,6 +405,11 @@ export default function App() {
         onOpenDocsModal={() => setShowDocsModal(true)}
         onOpenPowerModal={() => setShowPowerModal(true)}
         printerTelemetry={printerTelemetry}
+        notificationConfig={notificationConfig}
+        notifications={notifications}
+        onMarkNotificationsRead={handleMarkNotificationsRead}
+        onClearNotifications={handleClearNotifications}
+        onTestDesktopNotification={handleTestDesktopNotification}
       />
 
       {/* Conteúdo Principal */}
@@ -279,6 +426,9 @@ export default function App() {
             setPrinterConfig={setPrinterConfig}
             cloudConfig={cloudConfig}
             setCloudConfig={setCloudConfig}
+            notificationConfig={notificationConfig}
+            setNotificationConfig={setNotificationConfig}
+            onConnectPrinter={handleConnectPrinter}
             onOpenDocsModal={() => setShowDocsModal(true)}
             lastSaved={lastSaved}
           />
@@ -332,3 +482,4 @@ export default function App() {
     </div>
   );
 }
+

@@ -182,13 +182,13 @@ pub async fn start_session(
                 None => true,
             };
             if needs_worker {
-                if let Ok(worker_child) = CameraManager::start_rtsp_preview_worker(app.clone(), cam.id.clone(), cam.source.clone()) {
+                if let Ok(worker_child) = CameraManager::start_rtsp_preview_worker(app.clone(), (*state).clone(), cam.id.clone(), cam.source.clone()) {
                     procs.preview_processes.insert(cam.id.clone(), worker_child);
                 }
             }
         }
 
-        if cam.enabled && !cam.live_view_only {
+        if cam.enabled && cam.record_continuous_video && !cam.live_view_only {
             let output_video_file = videos_dir.join(format!("{}.mp4", cam.id));
             
             match FfmpegManager::start_continuous_recording(&cam.id, &cam.source, is_rtsp, &output_video_file) {
@@ -221,6 +221,9 @@ pub async fn start_session(
 
     state.is_session_active.store(true, Ordering::SeqCst);
     state.snapshot_counter.store(0, Ordering::SeqCst);
+
+    // Garante que o daemon de monitoramento em segundo plano esteja ativo
+    crate::notifications::NotificationsManager::start_background_monitor(app.clone(), (*state).clone());
 
     let session = SessionMetadata {
         session_id: session_name,
@@ -305,9 +308,22 @@ pub async fn trigger_manual_snapshot(
         // 1. Disparo de celular via ADB
         let adb_conf = state.adb_config.read().await.clone();
         let serial = state.adb_active_serial.read().await.clone();
+        let app_adb = app.clone();
+        let state_adb = (*state).clone();
         let adb_fut = async move {
             if adb_conf.enabled {
-                let _ = AdbManager::trigger_shutter(serial.as_deref()).await;
+                if let Err(err) = AdbManager::trigger_shutter(serial.as_deref()).await {
+                    crate::notifications::NotificationsManager::notify(
+                        Some(&app_adb),
+                        &state_adb,
+                        "🚨 Erro no Disparo ADB (Celular)",
+                        &format!("Não foi possível acionar o obturador do celular no disparo #{}: {}", idx, err),
+                        "error",
+                        "adb_error",
+                        Some("adb_shutter_err"),
+                    )
+                    .await;
+                }
             }
         };
 
@@ -331,6 +347,7 @@ pub async fn trigger_manual_snapshot(
             let s_dir = session_dir.clone();
             let ts = timestamp_str.clone();
             let app_h = app.clone();
+            let state_c = (*state).clone();
             tokio::spawn(async move {
                 let cam_dir = s_dir.join(format!("fotos_{}", cam.id));
                 let filename = format!("{}_frame_{:05}_{}.jpg", cam.id, idx, ts);
@@ -364,6 +381,17 @@ pub async fn trigger_manual_snapshot(
                     }
                     Err(e) => {
                         log::warn!("Aviso: Falha ao capturar snapshot da câmera {} ({}): {}", cam.name, cam.id, e);
+                        let dedupe = format!("cam_manual_snap_err_{}", cam.id);
+                        crate::notifications::NotificationsManager::notify(
+                            Some(&app_h),
+                            &state_c,
+                            "🚨 Erro na Captura da Câmera",
+                            &format!("Falha ao capturar foto da câmera '{}' (Disparo #{}): {}", cam.name, idx, e),
+                            "error",
+                            "camera_error",
+                            Some(&dedupe),
+                        )
+                        .await;
                     }
                 }
             })
@@ -380,10 +408,46 @@ pub async fn trigger_manual_snapshot(
     Ok(idx)
 }
 
-/// Renderiza o timelapse com FFmpeg multithread e filtros de pós-produção
+/// Renderiza o timelapse com FFmpeg multithread seguro, controle de RAM, progresso em tempo real e notificação desktop
 #[tauri::command]
-pub async fn render_timelapse(req: TimelapseRenderRequest) -> Result<String, String> {
-    FfmpegManager::render_timelapse(req).await
+pub async fn render_timelapse(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: TimelapseRenderRequest,
+) -> Result<String, String> {
+    match FfmpegManager::render_timelapse(Some(app.clone()), req).await {
+        Ok(out_path) => {
+            let fname = std::path::Path::new(&out_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&out_path);
+            crate::notifications::NotificationsManager::notify(
+                Some(&app),
+                &state,
+                "🎬 Timelapse Renderizado com Sucesso!",
+                &format!("O vídeo '{}' foi exportado e salvo no projeto.", fname),
+                "success",
+                "render_complete",
+                None,
+            )
+            .await;
+            Ok(out_path)
+        }
+        Err(err) => {
+            let short_err = err.lines().last().unwrap_or(&err);
+            crate::notifications::NotificationsManager::notify(
+                Some(&app),
+                &state,
+                "❌ Falha na Renderização do Timelapse",
+                &format!("Ocorreu um erro durante a codificação FFmpeg: {}", short_err),
+                "error",
+                "render_complete",
+                None,
+            )
+            .await;
+            Err(err)
+        }
+    }
 }
 
 /// Lista todas as fotos de uma sessão no disco com metadados para a aba Estúdio
@@ -501,9 +565,15 @@ pub async fn repair_video_file(file_path: String) -> Result<String, String> {
     FfmpegManager::repair_corrupted_video(&p).await
 }
 
-/// Consulta telemetria em tempo real da impressora 3D
+/// Consulta telemetria em tempo real da impressora 3D e sincroniza no monitor em segundo plano
 #[tauri::command]
-pub async fn get_printer_telemetry(config: PrinterConfig) -> Result<PrinterTelemetry, String> {
+pub async fn get_printer_telemetry(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    config: PrinterConfig,
+) -> Result<PrinterTelemetry, String> {
+    *state.printer_config.write().await = Some(config.clone());
+    crate::notifications::NotificationsManager::start_background_monitor(app, (*state).clone());
     PrinterApiManager::fetch_status(&config).await
 }
 
@@ -533,7 +603,7 @@ pub async fn start_camera_preview(
         let _ = existing.kill().await;
     }
 
-    match CameraManager::start_rtsp_preview_worker(app, camera_id.clone(), source) {
+    match CameraManager::start_rtsp_preview_worker(app, (*state).clone(), camera_id.clone(), source) {
         Ok(child) => {
             procs.preview_processes.insert(camera_id, child);
             Ok("Preview RTSP iniciado com sucesso".into())
@@ -577,15 +647,22 @@ pub struct AppConfigFile {
     pub cameras: Option<Vec<crate::state::CameraConfig>>,
     pub adb_config: Option<crate::state::AdbConfig>,
     pub base_output_dir: Option<String>,
+    #[serde(default)]
+    pub notification_config: Option<crate::notifications::NotificationConfig>,
+    #[serde(default)]
+    pub printer_config: Option<crate::printer_api::PrinterConfig>,
 }
 
-/// Salva permanentemente as configurações de câmeras e ADB no disco e sincroniza com o AppState
+/// Salva permanentemente as configurações de câmeras, ADB e notificações no disco e sincroniza com o AppState
 #[tauri::command]
 pub async fn save_app_config(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     cameras: Vec<crate::state::CameraConfig>,
     adb_config: crate::state::AdbConfig,
     base_output_dir: Option<String>,
+    notification_config: Option<crate::notifications::NotificationConfig>,
+    printer_config: Option<crate::printer_api::PrinterConfig>,
 ) -> Result<String, String> {
     // 1. Atualizar o estado em memória
     {
@@ -601,6 +678,15 @@ pub async fn save_app_config(
     if let Some(ref dir) = base_output_dir {
         *state.base_output_dir.write().await = FfmpegManager::resolve_path(dir);
     }
+    if let Some(ref n_cfg) = notification_config {
+        *state.notification_config.write().await = n_cfg.clone();
+    }
+    if let Some(ref p_cfg) = printer_config {
+        *state.printer_config.write().await = Some(p_cfg.clone());
+    }
+
+    // Garante que o daemon em segundo plano esteja ativo
+    crate::notifications::NotificationsManager::start_background_monitor(app, (*state).clone());
 
     // 2. Persistir no diretório de configuração do usuário
     let config_dir = dirs::config_dir()
@@ -609,10 +695,15 @@ pub async fn save_app_config(
     let _ = fs::create_dir_all(&config_dir);
     let config_path = config_dir.join("config.json");
 
+    let current_notif = state.notification_config.read().await.clone();
+    let current_printer = state.printer_config.read().await.clone();
+
     let payload = AppConfigFile {
         cameras: Some(cameras),
         adb_config: Some(adb_config),
         base_output_dir,
+        notification_config: Some(current_notif),
+        printer_config: current_printer,
     };
 
     let json_str = serde_json::to_string_pretty(&payload)
@@ -627,6 +718,7 @@ pub async fn save_app_config(
 /// Carrega configurações salvas do disco e sincroniza com o AppState
 #[tauri::command]
 pub async fn load_app_config(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AppConfigFile, String> {
     let config_dir = dirs::config_dir()
@@ -634,11 +726,15 @@ pub async fn load_app_config(
         .join("PrintPulseStudio");
     let config_path = config_dir.join("config.json");
 
+    crate::notifications::NotificationsManager::start_background_monitor(app, (*state).clone());
+
     if !config_path.exists() {
         return Ok(AppConfigFile {
             cameras: None,
             adb_config: None,
             base_output_dir: None,
+            notification_config: Some(state.notification_config.read().await.clone()),
+            printer_config: None,
         });
     }
 
@@ -659,6 +755,12 @@ pub async fn load_app_config(
     }
     if let Some(ref dir) = config.base_output_dir {
         *state.base_output_dir.write().await = FfmpegManager::resolve_path(dir);
+    }
+    if let Some(ref n_cfg) = config.notification_config {
+        *state.notification_config.write().await = n_cfg.clone();
+    }
+    if let Some(ref p_cfg) = config.printer_config {
+        *state.printer_config.write().await = Some(p_cfg.clone());
     }
 
     Ok(config)
@@ -933,6 +1035,66 @@ pub async fn pick_output_folder(
     }
 
     Ok(selected)
+}
+
+/// Retorna as configurações atuais de notificações desktop
+#[tauri::command]
+pub async fn get_notification_config(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::notifications::NotificationConfig, String> {
+    Ok(state.notification_config.read().await.clone())
+}
+
+/// Salva configurações de notificações desktop e monitor em segundo plano
+#[tauri::command]
+pub async fn save_notification_config(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    config: crate::notifications::NotificationConfig,
+) -> Result<String, String> {
+    *state.notification_config.write().await = config;
+    crate::notifications::NotificationsManager::start_background_monitor(app, (*state).clone());
+    Ok("Configurações de notificação atualizadas com sucesso.".into())
+}
+
+/// Retorna o histórico de notificações emitidas na sessão/aplicação
+#[tauri::command]
+pub async fn get_notification_history(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<crate::notifications::DesktopNotificationEvent>, String> {
+    Ok(state.notification_history.read().await.clone())
+}
+
+/// Limpa o histórico de notificações ou marca todas como lidas
+#[tauri::command]
+pub async fn clear_notification_history(
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    state.notification_history.write().await.clear();
+    Ok("Histórico de notificações limpo.".into())
+}
+
+/// Dispara manualmente uma notificação nativa no desktop (para testes, conclusão de impressão ou alertas críticos)
+#[tauri::command]
+pub async fn trigger_desktop_notification(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    title: String,
+    body: String,
+    level: String,
+    category: String,
+) -> Result<Option<crate::notifications::DesktopNotificationEvent>, String> {
+    let evt = crate::notifications::NotificationsManager::notify(
+        Some(&app),
+        &state,
+        &title,
+        &body,
+        &level,
+        &category,
+        None,
+    )
+    .await;
+    Ok(evt)
 }
 
 

@@ -11,6 +11,9 @@ import {
   SessionPhotoItem,
   VideoIntegrityResult,
   ProjectItem,
+  RenderProgressEvent,
+  NotificationConfig,
+  DesktopNotificationEvent,
 } from '../types';
 
 // Detecta se a aplicação está rodando dentro do shell nativo Tauri v2
@@ -214,7 +217,120 @@ export class TauriBridge {
     return () => {
       this.photoListeners = this.photoListeners.filter((cb) => cb !== callback);
       if (unlistenAdb) unlistenAdb();
-      if (unlistenCamera) unlistenCamera();
+    };
+  }
+
+  public subscribeRenderProgress(callback: (event: RenderProgressEvent) => void): () => void {
+    let unlistenProgress: (() => void) | null = null;
+    if (isTauriEnvironment()) {
+      listenTauri<RenderProgressEvent>('timelapse-render-progress', (payload) => {
+        if (payload) {
+          callback(payload);
+        }
+      }).then((unlisten) => {
+        unlistenProgress = unlisten;
+      });
+    }
+    return () => {
+      if (unlistenProgress) unlistenProgress();
+    };
+  }
+
+  private notificationListeners: ((evt: DesktopNotificationEvent) => void)[] = [];
+
+  public playAlertChime(level: 'success' | 'error' | 'warn' | 'info') {
+    if (typeof window === 'undefined') return;
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+
+      if (level === 'error') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(360, now);
+        osc.frequency.setValueAtTime(240, now + 0.14);
+        gain.gain.setValueAtTime(0.12, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+        osc.start(now);
+        osc.stop(now + 0.36);
+      } else if (level === 'success') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(523.25, now); // C5
+        osc.frequency.setValueAtTime(659.25, now + 0.11); // E5
+        osc.frequency.setValueAtTime(783.99, now + 0.22); // G5
+        gain.gain.setValueAtTime(0.12, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+        osc.start(now);
+        osc.stop(now + 0.42);
+      } else {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(440, now);
+        gain.gain.setValueAtTime(0.1, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+        osc.start(now);
+        osc.stop(now + 0.25);
+      }
+    } catch {
+      // Ignora caso autoplay de áudio esteja bloqueado
+    }
+  }
+
+  public subscribeNotifications(
+    callback: (event: DesktopNotificationEvent) => void,
+    getSoundEnabled?: () => boolean
+  ): () => void {
+    this.notificationListeners.push(callback);
+    let unlistenNotif: (() => void) | null = null;
+
+    if (isTauriEnvironment()) {
+      listenTauri<DesktopNotificationEvent>('desktop-notification', (payload) => {
+        if (payload) {
+          this.addLog(
+            payload.level === 'error' ? 'error' : payload.level === 'warn' ? 'warn' : 'success',
+            payload.category.includes('adb')
+              ? 'adb'
+              : payload.category.includes('camera')
+              ? 'camera'
+              : payload.category.includes('print')
+              ? 'printer'
+              : 'session',
+            `🔔 [Notificação Desktop] ${payload.title} — ${payload.body}`
+          );
+          if (!getSoundEnabled || getSoundEnabled()) {
+            this.playAlertChime(payload.level);
+          }
+          callback(payload);
+        }
+      }).then((unlisten) => {
+        unlistenNotif = unlisten;
+      });
+    }
+
+    return () => {
+      this.notificationListeners = this.notificationListeners.filter((cb) => cb !== callback);
+      if (unlistenNotif) unlistenNotif();
+    };
+  }
+
+  public subscribePrinterTelemetry(callback: (telemetry: PrinterTelemetry) => void): () => void {
+    let unlistenPrinter: (() => void) | null = null;
+    if (isTauriEnvironment()) {
+      listenTauri<PrinterTelemetry>('printer-telemetry-update', (payload) => {
+        if (payload) {
+          callback(payload);
+        }
+      }).then((unlisten) => {
+        unlistenPrinter = unlisten;
+      });
+    }
+    return () => {
+      if (unlistenPrinter) unlistenPrinter();
     };
   }
 
@@ -1018,11 +1134,13 @@ export class TauriBridge {
     return null;
   }
 
-  // Salvar configurações de Câmeras e ADB no disco e backend Rust
+  // Salvar configurações de Câmeras, ADB, Impressora e Notificações no disco e backend Rust
   public async saveAppConfig(
     cameras: CameraConfig[],
     adbConfig: AdbConfig,
-    baseOutputDir?: string
+    baseOutputDir?: string,
+    notificationConfig?: NotificationConfig,
+    printerConfig?: PrinterConfig
   ): Promise<string | null> {
     if (isTauriEnvironment()) {
       try {
@@ -1056,6 +1174,8 @@ export class TauriBridge {
           cameras: rustCameras,
           adbConfig: rustAdbConfig,
           baseOutputDir,
+          notificationConfig: notificationConfig || null,
+          printerConfig: printerConfig || null,
         });
         return res;
       } catch (err: any) {
@@ -1065,11 +1185,13 @@ export class TauriBridge {
     return null;
   }
 
-  // Carregar configurações de Câmeras e ADB do disco via backend Rust
+  // Carregar configurações de Câmeras, ADB, Impressora e Notificações do disco via backend Rust
   public async loadAppConfig(): Promise<{
     cameras?: CameraConfig[];
     adbConfig?: Partial<AdbConfig>;
     baseOutputDir?: string;
+    notificationConfig?: NotificationConfig;
+    printerConfig?: PrinterConfig;
   } | null> {
     if (isTauriEnvironment()) {
       try {
@@ -1079,6 +1201,10 @@ export class TauriBridge {
           adb_config?: any;
           baseOutputDir?: string;
           base_output_dir?: string;
+          notificationConfig?: any;
+          notification_config?: any;
+          printerConfig?: any;
+          printer_config?: any;
         }>('load_app_config');
 
         if (!res) return null;
@@ -1087,6 +1213,8 @@ export class TauriBridge {
           cameras?: CameraConfig[];
           adbConfig?: Partial<AdbConfig>;
           baseOutputDir?: string;
+          notificationConfig?: NotificationConfig;
+          printerConfig?: PrinterConfig;
         } = {};
 
         if (res.cameras && Array.isArray(res.cameras) && res.cameras.length > 0) {
@@ -1126,12 +1254,146 @@ export class TauriBridge {
           result.baseOutputDir = baseDir;
         }
 
+        const notif = res.notificationConfig || res.notification_config;
+        if (notif) {
+          result.notificationConfig = {
+            enabled: notif.enabled !== false,
+            notifyOnPrintComplete: (notif.notifyOnPrintComplete ?? notif.notify_on_print_complete) !== false,
+            notifyOnCameraError: (notif.notifyOnCameraError ?? notif.notify_on_camera_error) !== false,
+            notifyOnAdbError: (notif.notifyOnAdbError ?? notif.notify_on_adb_error) !== false,
+            notifyOnRenderComplete: (notif.notifyOnRenderComplete ?? notif.notify_on_render_complete) !== false,
+            soundEnabled: (notif.soundEnabled ?? notif.sound_enabled) !== false,
+            backgroundMonitorIntervalSec: Number(notif.backgroundMonitorIntervalSec ?? notif.background_monitor_interval_sec ?? 5),
+            cooldownSeconds: Number(notif.cooldownSeconds ?? notif.cooldown_seconds ?? 45),
+          };
+        }
+
+        const prt = res.printerConfig || res.printer_config;
+        if (prt) {
+          result.printerConfig = {
+            id: prt.id || 'printer_local',
+            name: prt.name || 'Bambu Lab A1',
+            brand: prt.brand || 'bambu_lab',
+            hostAddress: prt.hostAddress || prt.host_address || '',
+            port: Number(prt.port || 8883),
+            apiKey: prt.apiKey || prt.api_key || '',
+            accessCode: prt.accessCode || prt.access_code || '',
+            serialNumber: prt.serialNumber || prt.serial_number || '',
+            isConnected: !!(prt.isConnected ?? prt.is_connected),
+          };
+        }
+
         return result;
       } catch (err) {
         console.warn('Falha ao carregar configurações do disco via Tauri:', err);
       }
     }
     return null;
+  }
+
+  // Salvar configurações de notificações no backend Tauri
+  public async saveNotificationConfig(config: NotificationConfig): Promise<void> {
+    if (isTauriEnvironment()) {
+      try {
+        await invokeTauri<string>('save_notification_config', { config });
+      } catch (err) {
+        console.warn('Falha ao sincronizar config de notificações no Tauri:', err);
+      }
+    }
+  }
+
+  // Obter histórico de notificações emitidas pelo backend Tauri
+  public async getNotificationHistory(): Promise<DesktopNotificationEvent[]> {
+    if (isTauriEnvironment()) {
+      try {
+        const list = await invokeTauri<DesktopNotificationEvent[]>('get_notification_history');
+        return list || [];
+      } catch (err) {
+        console.warn('Falha ao consultar histórico de notificações:', err);
+      }
+    }
+    return [];
+  }
+
+  // Limpar histórico de notificações no backend Tauri
+  public async clearNotificationHistory(): Promise<void> {
+    if (isTauriEnvironment()) {
+      try {
+        await invokeTauri<string>('clear_notification_history');
+      } catch (err) {
+        console.warn('Falha ao limpar histórico de notificações:', err);
+      }
+    }
+  }
+
+  // Disparar notificação nativa no desktop (com fallback para Web Notification API e WebAudio)
+  public async triggerDesktopNotification(
+    title: string,
+    body: string,
+    level: 'success' | 'error' | 'warn' | 'info' = 'info',
+    category: 'print_complete' | 'camera_error' | 'adb_error' | 'render_complete' | 'test' = 'test',
+    soundEnabled: boolean = true
+  ): Promise<DesktopNotificationEvent | null> {
+    // Dispara também via Web Notification API se disponível e autorizado pelo SO/WebView
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      if (Notification.permission === 'granted') {
+        try {
+          new Notification(title, { body, silent: !soundEnabled });
+        } catch {}
+      } else if (Notification.permission === 'default') {
+        Notification.requestPermission().then((perm) => {
+          if (perm === 'granted') {
+            try {
+              new Notification(title, { body, silent: !soundEnabled });
+            } catch {}
+          }
+        }).catch(() => {});
+      }
+    }
+
+    if (isTauriEnvironment()) {
+      try {
+        const evt = await invokeTauri<DesktopNotificationEvent | null>('trigger_desktop_notification', {
+          title,
+          body,
+          level,
+          category,
+        });
+        return evt;
+      } catch (err) {
+        console.warn('Erro ao disparar notificação Tauri:', err);
+      }
+    }
+
+    // Fallback caso fora do Tauri (browser preview)
+    const fallbackEvt: DesktopNotificationEvent = {
+      id: Math.random().toString(36).substring(2, 10),
+      title,
+      body,
+      level,
+      category,
+      timestamp: new Date().toLocaleTimeString('pt-BR', { hour12: false }),
+      read: false,
+    };
+
+    if (soundEnabled) {
+      this.playAlertChime(level);
+    }
+
+    this.addLog(
+      level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'success',
+      category.includes('adb')
+        ? 'adb'
+        : category.includes('camera')
+        ? 'camera'
+        : category.includes('print')
+        ? 'printer'
+        : 'session',
+      `🔔 [Notificação Desktop] ${title} — ${body}`
+    );
+
+    this.notificationListeners.forEach((cb) => cb(fallbackEvt));
+    return fallbackEvt;
   }
 }
 

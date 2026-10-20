@@ -140,8 +140,28 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
   // Status de Renderização e Upload
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
+  const [renderStats, setRenderStats] = useState<{
+    currentFrame: number;
+    totalFrames: number;
+    fps: number;
+    speed: string;
+  } | null>(null);
   const [renderCompleteMsg, setRenderCompleteMsg] = useState<string | null>(null);
   const [cloudUploadProgress, setCloudUploadProgress] = useState<number | null>(null);
+
+  // Ouve o progresso real emitido pelo FFmpeg frame a frame
+  useEffect(() => {
+    const unsub = bridge.subscribeRenderProgress((evt) => {
+      setRenderProgress(Math.round(evt.percent));
+      setRenderStats({
+        currentFrame: evt.currentFrame,
+        totalFrames: evt.totalFrames,
+        fps: evt.fps,
+        speed: evt.speed,
+      });
+    });
+    return unsub;
+  }, []);
 
   // Inicializa transmissões incluídas baseado nas câmeras disponíveis
   useEffect(() => {
@@ -450,7 +470,8 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
     }
 
     setIsRendering(true);
-    setRenderProgress(10);
+    setRenderProgress(0);
+    setRenderStats(null);
     setRenderCompleteMsg(null);
     setCloudUploadProgress(null);
 
@@ -486,12 +507,7 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
         `[RENDER TIMELAPSE] Processando ${framesToRender} frames de '${targetSession.sessionId}' com layout ${layout.toUpperCase()} e pastas: [${foldersToRender.join(', ')}]`
       );
 
-      const progressTimer = setInterval(() => {
-        setRenderProgress((prev) => (prev < 90 ? prev + 15 : prev));
-      }, 300);
-
       const generatedFileName = await bridge.renderTimelapse(exportSettings, targetSession, foldersToRender);
-      clearInterval(progressTimer);
       setRenderProgress(100);
 
       const fileName = generatedFileName.split(/[/\\]/).pop() || `timelapse_${targetSession.sessionId}_${resolution}.mp4`;
@@ -1263,8 +1279,25 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
             </button>
 
             {isRendering && (
-              <div className="w-full bg-slate-950 h-2 rounded-full overflow-hidden">
-                <div className="bg-emerald-400 h-full rounded-full transition-all" style={{ width: `${renderProgress}%` }}></div>
+              <div className="space-y-1.5 bg-slate-950/80 p-3 rounded-xl border border-slate-800">
+                <div className="flex items-center justify-between text-[11px] font-mono text-slate-300">
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                    {renderStats && renderStats.totalFrames > 0
+                      ? `Codificando: Frame ${renderStats.currentFrame} / ${renderStats.totalFrames}`
+                      : 'Inicializando FFmpeg com baixo consumo de RAM...'}
+                  </span>
+                  <span className="text-emerald-400 font-bold">
+                    {renderStats && renderStats.fps > 0 ? `${renderStats.fps.toFixed(0)} FPS • ${renderStats.speed} • ` : ''}
+                    {renderProgress}%
+                  </span>
+                </div>
+                <div className="w-full bg-slate-900 h-2.5 rounded-full overflow-hidden border border-slate-800">
+                  <div
+                    className="bg-gradient-to-r from-teal-400 to-emerald-400 h-full rounded-full transition-all duration-150 shadow-sm shadow-emerald-400/50"
+                    style={{ width: `${Math.max(2, renderProgress)}%` }}
+                  ></div>
+                </div>
               </div>
             )}
 

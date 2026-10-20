@@ -123,6 +123,10 @@ pub struct AppState {
     pub shutdown_tx: broadcast::Sender<()>,
     pub seen_adb_photos: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     pub adb_active_serial: RwLock<Option<String>>,
+    pub notification_config: RwLock<crate::notifications::NotificationConfig>,
+    pub notification_history: RwLock<Vec<crate::notifications::DesktopNotificationEvent>>,
+    pub printer_config: RwLock<Option<crate::printer_api::PrinterConfig>>,
+    pub background_monitor_running: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -148,6 +152,10 @@ impl AppState {
             shutdown_tx,
             seen_adb_photos: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             adb_active_serial: RwLock::new(None),
+            notification_config: RwLock::new(crate::notifications::NotificationConfig::default()),
+            notification_history: RwLock::new(Vec::new()),
+            printer_config: RwLock::new(None),
+            background_monitor_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -192,6 +200,7 @@ impl AppState {
     /// Encerramento imediato e síncrono de todos os subprocessos ao fechar o aplicativo (nunca entra em deadlock)
     pub fn shutdown_all_on_exit(&self) {
         self.is_session_active.store(false, Ordering::SeqCst);
+        self.background_monitor_running.store(false, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(());
 
         if let Ok(mut procs) = self.processes.try_lock() {
