@@ -470,8 +470,13 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
     }
 
     setIsRendering(true);
-    setRenderProgress(0);
-    setRenderStats(null);
+    setRenderProgress(1);
+    setRenderStats({
+      currentFrame: 0,
+      totalFrames: Math.max(1, framesToRender),
+      fps: 0,
+      speed: 'Iniciando...',
+    });
     setRenderCompleteMsg(null);
     setCloudUploadProgress(null);
 
@@ -545,9 +550,9 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
   };
 
   const sessionIdName = session ? session.sessionId : activeProject ? activeProject.id : 'sessao_YYYY-MM-DD';
-  const generatedFfmpegCommand = `ffmpeg -y -f concat -safe 0 -i "concat_${fps}.txt" \\
-  -vf "scale=${resolution === '4k' ? '3840:2160' : resolution === '2k' ? '2560:1440' : '1920:1080'},eq=brightness=${(brightness / 100).toFixed(2)}:contrast=${(contrast / 100).toFixed(2)}:saturation=${(saturation / 100).toFixed(2)}${sharpen ? ',unsharp=5:5:1.0' : ''}${watermarkText ? `,drawtext=text='${watermarkText}':fontcolor=white@${(watermarkOpacity / 100).toFixed(2)}:fontsize=28:box=1:boxcolor=black@0.6:x=w-tw-30:y=h-th-30` : ''}" \\
-  -c:v ${codec} -crf ${crf} -preset medium -pix_fmt yuv420p -movflags +faststart "export_${sessionIdName}_${resolution}.mp4"`;
+  const generatedFfmpegCommand = `ffmpeg -y -threads 2 -f image2pipe -framerate ${fps} -i pipe:0 \\
+  -vf "scale=${resolution === '4k' ? '3840:2160' : resolution === '2k' ? '2560:1440' : '1920:1080'}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p,pad=${resolution === '4k' ? '3840:2160' : resolution === '2k' ? '2560:1440' : '1920:1080'}:(ow-iw)/2:(oh-ih)/2,setsar=1,eq=brightness=${(brightness / 100).toFixed(2)}:contrast=${(contrast / 100).toFixed(2)}:saturation=${(saturation / 100).toFixed(2)}${sharpen ? ',unsharp=5:5:0.8:5:5:0.0' : ''}" \\
+  -r ${fps} -c:v ${codec} -preset veryfast -crf ${crf} -x264-params "threads=4:lookahead_threads=1:rc_lookahead=6:sync_lookahead=0:bframes=0" -pix_fmt yuv420p -movflags +faststart "timelapse_${sessionIdName}_${resolution}.mp4"`;
 
   // Carrega conjunto de fotos de demonstração para teste rápido do estúdio
   const loadSampleDemoFrames = () => {

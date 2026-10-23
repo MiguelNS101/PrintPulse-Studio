@@ -36,6 +36,8 @@ pub struct AdbPhotoEvent {
     pub size_bytes: u64,
     #[serde(default, alias = "preview_url", alias = "previewUrl")]
     pub preview_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "remote_filename", alias = "remoteFilename")]
+    pub remote_filename: Option<String>,
 }
 
 pub struct AdbManager;
@@ -50,7 +52,7 @@ impl AdbManager {
             .args(["tcpip", &port_str])
             .output()
             .await
-            .map_err(|e| format!("Erro ao executar adb: {}. Certifique-se de que o Platform-Tools do Android está no PATH.", e))?;
+            .map_err(|e| format!("Erro ao executar adb: {}. Certifique-se de que o Platform-Tools do Android está instalado.", e))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -64,8 +66,53 @@ impl AdbManager {
         }
     }
 
-    /// Testa a conexão do ADB e retorna os dispositivos conectados
+    /// Lista todos os dispositivos reportados por `adb devices -l`
+    async fn query_adb_devices() -> Result<Vec<AdbDeviceInfo>, String> {
+        let output = create_async_command("adb")
+            .args(["devices", "-l"])
+            .output()
+            .await
+            .map_err(|e| format!("Erro ao executar binário 'adb': {}. Certifique-se de que o Android SDK Platform-Tools está instalado.", e))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut devices = Vec::new();
+
+        for line in stdout.lines().skip(1) {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('*') {
+                continue;
+            }
+
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let serial = parts[0].to_string();
+                let state = parts[1].to_string();
+
+                let mut model = "Dispositivo Android".to_string();
+                for part in &parts[2..] {
+                    if let Some(stripped) = part.strip_prefix("model:") {
+                        model = stripped.replace('_', " ");
+                    }
+                }
+
+                let is_online = state.eq_ignore_ascii_case("device");
+                devices.push(AdbDeviceInfo {
+                    serial,
+                    state,
+                    model,
+                    is_connected: is_online,
+                    battery_level: None,
+                });
+            }
+        }
+
+        Ok(devices)
+    }
+
+    /// Testa a conexão do ADB e retorna o dispositivo conectado e online
     pub async fn test_connection(wifi_addr: Option<&str>) -> Result<AdbDeviceInfo, String> {
+        let mut target_wifi: Option<String> = None;
+
         // Se houver endereço Wi-Fi especificado, tenta conectar primeiro
         if let Some(addr) = wifi_addr {
             let addr_clean = addr.trim();
@@ -75,6 +122,7 @@ impl AdbManager {
                 } else {
                     format!("{}:5555", addr_clean)
                 };
+                target_wifi = Some(target.clone());
 
                 let conn_output = create_async_command("adb")
                     .args(["connect", &target])
@@ -88,65 +136,55 @@ impl AdbManager {
 
                 log::info!("[ADB connect] {}", combined.trim());
 
-                if combined.contains("Connection refused") || combined.contains("cannot connect") || combined.contains("failed to connect") {
+                if combined.contains("Connection refused")
+                    || combined.contains("cannot connect")
+                    || combined.contains("failed to connect")
+                    || combined.contains("No route to host")
+                {
                     return Err(format!(
                         "Falha ao conectar via Wi-Fi ao endereço {}: {}. Dica: Conecte o celular via cabo USB uma vez e clique em 'Ativar Modo Wi-Fi (adb tcpip 5555)' antes de conectar sem fio.",
-                        target, combined.trim()
+                        target,
+                        combined.trim()
                     ));
                 }
             }
         }
 
-        // Executa `adb devices -l`
-        let output = create_async_command("adb")
-            .args(["devices", "-l"])
-            .output()
-            .await
-            .map_err(|e| format!("Erro ao executar binário 'adb': {}. Certifique-se de que o Android SDK Platform-Tools está no PATH.", e))?;
+        let mut devices = Self::query_adb_devices().await?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut devices = Vec::new();
-
-        for line in stdout.lines().skip(1) {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
+        // Se algum dispositivo estiver em estado "offline", tenta reconectar automaticamente
+        if devices.iter().any(|d| d.state.eq_ignore_ascii_case("offline")) && !devices.iter().any(|d| d.is_connected) {
+            let _ = create_async_command("adb").args(["reconnect", "offline"]).output().await;
+            if let Some(ref target) = target_wifi {
+                let _ = create_async_command("adb").args(["disconnect", target]).output().await;
+                let _ = create_async_command("adb").args(["connect", target]).output().await;
             }
-
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let serial = parts[0].to_string();
-                let state = parts[1].to_string();
-
-                let mut model = "Dispositivo Android".to_string();
-                for part in &parts[2..] {
-                    if part.starts_with("model:") {
-                        model = part.replace("model:", "").replace('_', " ");
-                    }
-                }
-
-                devices.push(AdbDeviceInfo {
-                    serial,
-                    state,
-                    model,
-                    is_connected: true,
-                    battery_level: None,
-                });
+            sleep(Duration::from_millis(350)).await;
+            if let Ok(refreshed) = Self::query_adb_devices().await {
+                devices = refreshed;
             }
         }
 
-        if let Some(dev) = devices.first() {
-            if dev.state.to_lowercase() == "unauthorized" {
-                return Err(format!(
-                    "Celular detectado ({}), mas a Depuração USB está NÃO AUTORIZADA! Desbloqueie a tela do celular e clique em 'Permitir' na janela de autorização do computador.",
-                    dev.serial
-                ));
-            }
+        // 1. Prioriza dispositivo ONLINE ("device") que corresponda ao IP Wi-Fi solicitado (se informado)
+        let selected_online = if let Some(ref target) = target_wifi {
+            devices
+                .iter()
+                .find(|d| d.is_connected && d.serial == *target)
+                .or_else(|| devices.iter().find(|d| d.is_connected))
+                .cloned()
+        } else {
+            // Se modo USB, prioriza serial USB (sem ':') que esteja online, ou qualquer online
+            devices
+                .iter()
+                .find(|d| d.is_connected && !d.serial.contains(':'))
+                .or_else(|| devices.iter().find(|d| d.is_connected))
+                .cloned()
+        };
 
+        if let Some(mut dev_clone) = selected_online {
             // Tenta obter nível de bateria via dumpsys battery
-            let mut dev_clone = dev.clone();
             if let Ok(battery_out) = create_async_command("adb")
-                .args(["-s", &dev.serial, "shell", "dumpsys", "battery"])
+                .args(["-s", &dev_clone.serial, "shell", "dumpsys", "battery"])
                 .output()
                 .await
             {
@@ -161,10 +199,83 @@ impl AdbManager {
                     }
                 }
             }
-            Ok(dev_clone)
-        } else {
-            Err("Nenhum dispositivo Android detectado via ADB. Verifique se a Depuração USB está ativada no celular ou se o IP do Wi-Fi está correto.".into())
+            return Ok(dev_clone);
         }
+
+        // 2. Verifica se há dispositivo não autorizado
+        if let Some(unauth) = devices.iter().find(|d| d.state.eq_ignore_ascii_case("unauthorized")) {
+            return Err(format!(
+                "Celular detectado ({}), mas a Depuração USB está NÃO AUTORIZADA! Desbloqueie a tela do celular e toque em 'Permitir' na janela de autorização USB.",
+                unauth.serial
+            ));
+        }
+
+        // 3. Verifica se há dispositivo offline
+        if let Some(off) = devices.iter().find(|d| d.state.eq_ignore_ascii_case("offline")) {
+            return Err(format!(
+                "Celular detectado ({}), porém está OFFLINE no ADB. Reconecte o cabo USB ou reative a Depuração USB no celular.",
+                off.serial
+            ));
+        }
+
+        Err("Nenhum dispositivo Android detectado via ADB. Verifique se o cabo USB está conectado com Depuração USB ativa ou se o IP do Wi-Fi está correto.".into())
+    }
+
+    /// Tenta descobrir ou recuperar automaticamente o serial de um dispositivo Android online
+    pub async fn try_auto_reconnect(state: &crate::state::AppState) -> Option<String> {
+        let adb_conf = state.adb_config.read().await.clone();
+        if !adb_conf.enabled {
+            return None;
+        }
+
+        // 1. Consulta dispositivos já conectados e online
+        if let Ok(devices) = Self::query_adb_devices().await {
+            let online = if adb_conf.connection_mode == "wifi" && !adb_conf.wifi_address.trim().is_empty() {
+                let addr = adb_conf.wifi_address.trim();
+                let target = if addr.contains(':') { addr.to_string() } else { format!("{}:5555", addr) };
+                devices
+                    .iter()
+                    .find(|d| d.is_connected && d.serial == target)
+                    .or_else(|| devices.iter().find(|d| d.is_connected))
+                    .cloned()
+            } else {
+                devices
+                    .iter()
+                    .find(|d| d.is_connected && !d.serial.contains(':'))
+                    .or_else(|| devices.iter().find(|d| d.is_connected))
+                    .cloned()
+            };
+
+            if let Some(dev) = online {
+                *state.adb_active_serial.write().await = Some(dev.serial.clone());
+                return Some(dev.serial);
+            }
+        }
+
+        // 2. Se estiver em modo Wi-Fi e com IP preenchido, tenta `adb connect` silenciosamente
+        if adb_conf.connection_mode == "wifi" && !adb_conf.wifi_address.trim().is_empty() {
+            let addr = adb_conf.wifi_address.trim();
+            let target = if addr.contains(':') {
+                addr.to_string()
+            } else {
+                format!("{}:5555", addr)
+            };
+
+            let _ = create_async_command("adb")
+                .args(["connect", &target])
+                .output()
+                .await;
+
+            if let Ok(devices) = Self::query_adb_devices().await {
+                if let Some(dev) = devices.into_iter().find(|d| d.is_connected) {
+                    *state.adb_active_serial.write().await = Some(dev.serial.clone());
+                    return Some(dev.serial);
+                }
+            }
+        }
+
+        *state.adb_active_serial.write().await = None;
+        None
     }
 
     /// Helper para criar comando ADB direcionado ao serial específico (se disponível)
@@ -199,6 +310,55 @@ impl AdbManager {
         }
     }
 
+    /// Descobre as pastas reais de câmera existentes no celular evitando symlinks duplicados
+    pub async fn discover_camera_dirs(remote_path_hint: Option<&str>, serial: Option<&str>) -> Vec<String> {
+        let mut primary_candidates = Vec::new();
+        if let Some(p) = remote_path_hint {
+            let clean = p.trim().trim_end_matches('/');
+            if !clean.is_empty() {
+                primary_candidates.push(clean.to_string());
+            }
+        }
+        for default_dir in ["/sdcard/DCIM/OpenCamera", "/sdcard/DCIM/Camera", "/sdcard/DCIM/100ANDRO"] {
+            if !primary_candidates.iter().any(|c| c == default_dir) {
+                primary_candidates.push(default_dir.to_string());
+            }
+        }
+
+        let mut active_dirs = Vec::new();
+        for dir in &primary_candidates {
+            if let Ok(res) = Self::adb_cmd(serial)
+                .args(["shell", "ls", "-d", dir])
+                .output()
+                .await
+            {
+                let out_str = String::from_utf8_lossy(&res.stdout);
+                let err_str = String::from_utf8_lossy(&res.stderr);
+                if res.status.success() && !out_str.contains("No such file") && !err_str.contains("No such file") {
+                    active_dirs.push(dir.clone());
+                }
+            }
+        }
+
+        // Apenas se /sdcard/... não existir na ROM, testa /storage/emulated/0/...
+        if active_dirs.is_empty() {
+            for fallback_dir in ["/storage/emulated/0/DCIM/OpenCamera", "/storage/emulated/0/DCIM/Camera"] {
+                if let Ok(res) = Self::adb_cmd(serial)
+                    .args(["shell", "ls", "-d", fallback_dir])
+                    .output()
+                    .await
+                {
+                    let out_str = String::from_utf8_lossy(&res.stdout);
+                    if res.status.success() && !out_str.contains("No such file") {
+                        active_dirs.push(fallback_dir.to_string());
+                    }
+                }
+            }
+        }
+
+        active_dirs
+    }
+
     /// Procura a foto mais recente nas pastas de câmera do Android e faz o download imediato
     pub async fn pull_latest_photo(
         dest_dir: &std::path::Path,
@@ -206,18 +366,11 @@ impl AdbManager {
         snapshot_index: u32,
         serial: Option<&str>,
     ) -> Result<AdbPhotoEvent, String> {
-        let mut candidate_dirs = Vec::new();
-        if let Some(p) = remote_path_hint {
-            if !p.trim().is_empty() {
-                candidate_dirs.push(p.trim().trim_end_matches('/').to_string());
-            }
+        let mut candidate_dirs = Self::discover_camera_dirs(remote_path_hint, serial).await;
+        if candidate_dirs.is_empty() {
+            candidate_dirs.push("/sdcard/DCIM/OpenCamera".to_string());
+            candidate_dirs.push("/sdcard/DCIM/Camera".to_string());
         }
-        candidate_dirs.push("/sdcard/DCIM/Camera".to_string());
-        candidate_dirs.push("/sdcard/DCIM/OpenCamera".to_string());
-        candidate_dirs.push("/storage/emulated/0/DCIM/Camera".to_string());
-        candidate_dirs.push("/storage/emulated/0/DCIM/OpenCamera".to_string());
-        candidate_dirs.push("/sdcard/DCIM/100ANDRO".to_string());
-        candidate_dirs.push("/storage/emulated/0/DCIM/100ANDRO".to_string());
 
         let mut newest_file: Option<(String, String)> = None;
 
@@ -233,7 +386,11 @@ impl AdbManager {
                     for line in stdout.lines() {
                         let fname = line.trim();
                         let lower = fname.to_lowercase();
-                        if (lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp") || lower.ends_with(".dng"))
+                        if (lower.ends_with(".jpg")
+                            || lower.ends_with(".jpeg")
+                            || lower.ends_with(".png")
+                            || lower.ends_with(".webp")
+                            || lower.ends_with(".dng"))
                             && !fname.contains("No such file")
                             && !fname.contains("Permission denied")
                             && !fname.contains("not found")
@@ -252,7 +409,7 @@ impl AdbManager {
         }
 
         let (found_dir, found_filename) = newest_file.ok_or_else(|| {
-            "Nenhuma foto encontrada nas pastas do celular (/sdcard/DCIM/Camera ou /sdcard/DCIM/OpenCamera). Certifique-se de que o app de câmera tirou e salvou a foto no armazenamento interno.".to_string()
+            "Nenhuma foto encontrada nas pastas do celular (/sdcard/DCIM/OpenCamera ou /sdcard/DCIM/Camera). Certifique-se de que o app de câmera tirou e salvou a foto no armazenamento interno.".to_string()
         })?;
 
         let remote_full_path = format!("{}/{}", found_dir, found_filename);
@@ -293,79 +450,27 @@ impl AdbManager {
             snapshot_index,
             size_bytes,
             preview_url,
+            remote_filename: Some(found_filename),
         })
     }
 
-    /// Inicia o worker assíncrono inteligente de monitoramento da câmera do Android
-    /// Monitora tanto Open Camera quanto Câmera Padrão (Samsung, Xiaomi, Motorola, etc.)
-    /// Funciona tanto na aba de Monitoramento Ao Vivo quanto durante a Gravação de Sessão
+    /// Inicia o worker assíncrono inteligente de monitoramento da câmera do Android.
+    /// Garante catalogação prévia (baseline) em qualquer conexão/reconexão para NUNCA puxar fotos antigas da galeria de uma vez.
     pub fn start_polling_worker(
         app_handle: AppHandle,
         state: Arc<crate::state::AppState>,
     ) {
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             log::info!("Iniciando monitoramento inteligente e contínuo de fotos do celular via ADB...");
 
-            // 1. Monta lista completa de pastas de câmera no Android
-            let mut candidate_paths = Vec::new();
-            {
-                let adb_conf = state.adb_config.read().await;
-                if !adb_conf.remote_path.trim().is_empty() {
-                    candidate_paths.push(adb_conf.remote_path.trim().trim_end_matches('/').to_string());
-                }
-            }
-            candidate_paths.push("/sdcard/DCIM/Camera".to_string());
-            candidate_paths.push("/sdcard/DCIM/OpenCamera".to_string());
-            candidate_paths.push("/storage/emulated/0/DCIM/Camera".to_string());
-            candidate_paths.push("/storage/emulated/0/DCIM/OpenCamera".to_string());
-            candidate_paths.push("/sdcard/DCIM/100ANDRO".to_string());
-            candidate_paths.push("/storage/emulated/0/DCIM/100ANDRO".to_string());
-            candidate_paths.push("/sdcard/Pictures".to_string());
-
-            let mut unique_paths = Vec::new();
-            let mut seen_p = HashSet::new();
-            for p in candidate_paths {
-                if !seen_p.contains(&p) {
-                    seen_p.insert(p.clone());
-                    unique_paths.push(p);
-                }
-            }
-
-            // Descobre quais pastas realmente existem no celular
-            let serial = state.adb_active_serial.read().await.clone();
-            let mut active_dirs = Vec::new();
-            for p in &unique_paths {
-                let test_out = Self::adb_cmd(serial.as_deref())
-                    .args(["shell", "ls", "-d", p])
-                    .output()
-                    .await;
-                if let Ok(res) = test_out {
-                    let out_str = String::from_utf8_lossy(&res.stdout);
-                    if res.status.success() && !out_str.contains("No such file") {
-                        active_dirs.push(p.clone());
-                    }
-                }
-            }
-
-            // Fallback caso ls -d não responda
-            if active_dirs.is_empty() {
-                active_dirs.push("/sdcard/DCIM/Camera".to_string());
-                active_dirs.push("/sdcard/DCIM/OpenCamera".to_string());
-            }
-
-            log::info!("Pastas ativas de fotos no celular para monitorar: {:?}", active_dirs);
-
-            // Carga inicial dos arquivos já existentes para não disparar fotos antigas da galeria
-            if let Ok(initial_list) = Self::list_remote_files_multi(&active_dirs, serial.as_deref()).await {
-                let mut seen = state.seen_adb_photos.lock().await;
-                for (_, f) in initial_list {
-                    seen.insert(f);
-                }
-                log::info!("ADB Watcher inicializado: {} fotos antigas catalogadas na memória.", seen.len());
-            }
+            let mut active_dirs: Vec<String> = Vec::new();
+            let mut baseline_initialized = false;
+            let mut last_session_id: Option<String> = None;
+            let mut consecutive_errors: u32 = 0;
+            let mut notified_disconnect = false;
 
             loop {
-                // Checa se o worker deve continuar
+                // 1. Checa se o worker deve continuar rodando
                 let running = {
                     let procs = state.processes.lock().await;
                     procs.adb_task_running.load(Ordering::SeqCst)
@@ -375,11 +480,66 @@ impl AdbManager {
                     break;
                 }
 
-                let current_serial = state.adb_active_serial.read().await.clone();
+                let adb_conf = state.adb_config.read().await.clone();
+                if !adb_conf.enabled {
+                    sleep(Duration::from_millis(1000)).await;
+                    continue;
+                }
 
+                // 2. Verifica se houve início de uma nova sessão para atualizar a baseline com segurança
+                let current_session_id = {
+                    let s_guard = state.current_session.read().await;
+                    s_guard.as_ref().and_then(|s| if s.is_active { Some(s.session_id.clone()) } else { None })
+                };
+                if current_session_id != last_session_id {
+                    if current_session_id.is_some() {
+                        // Nova sessão acabou de iniciar: força re-catalogação silenciosa do estado atual da galeria
+                        baseline_initialized = false;
+                        consecutive_errors = 0;
+                        notified_disconnect = false;
+                    }
+                    last_session_id = current_session_id.clone();
+                }
+
+                // 3. Obtém serial ativo ou tenta reconectar automaticamente se estiver None
+                let mut current_serial = state.adb_active_serial.read().await.clone();
+                if current_serial.is_none() {
+                    current_serial = Self::try_auto_reconnect(&state).await;
+                }
+
+                // 4. Se a baseline ainda não foi inicializada (ex: celular acabou de conectar ou sessão iniciou),
+                //    descobre as pastas reais do aparelho e cataloga TODAS as fotos existentes sem disparar!
+                if !baseline_initialized {
+                    let discovered = Self::discover_camera_dirs(Some(&adb_conf.remote_path), current_serial.as_deref()).await;
+                    if !discovered.is_empty() {
+                        active_dirs = discovered;
+                        if let Ok(initial_list) = Self::list_remote_files_multi(&active_dirs, current_serial.as_deref()).await {
+                            let mut seen = state.seen_adb_photos.lock().await;
+                            for (_, f) in initial_list {
+                                seen.insert(f);
+                            }
+                            baseline_initialized = true;
+                            consecutive_errors = 0;
+                            notified_disconnect = false;
+                            log::info!(
+                                "ADB Watcher sincronizado (pastas {:?}): {} fotos existentes catalogadas na base para ignorar histórico antigo.",
+                                active_dirs,
+                                seen.len()
+                            );
+                        }
+                    } else {
+                        // Celular ainda não está conectado ou pastas inacessíveis; aguarda sem gerar falso erro
+                        sleep(Duration::from_millis(1000)).await;
+                    }
+                    continue;
+                }
+
+                // 5. Ciclo normal de leitura das pastas ativas do celular
                 match Self::list_remote_files_multi(&active_dirs, current_serial.as_deref()).await {
                     Ok(current_files) => {
-                        // Filtra apenas fotos que ainda não foram catalogadas/importadas
+                        consecutive_errors = 0;
+                        notified_disconnect = false;
+
                         let mut new_unseen = Vec::new();
                         {
                             let seen = state.seen_adb_photos.lock().await;
@@ -390,13 +550,45 @@ impl AdbManager {
                             }
                         }
 
-                        // Se mais de uma foto foi detectada (ex: lote ou reconexão), processa em ordem cronológica (antigas primeiro)
+                        if new_unseen.is_empty() {
+                            let interval = adb_conf.poll_interval_ms.clamp(150, 5000);
+                            sleep(Duration::from_millis(interval)).await;
+                            continue;
+                        }
+
+                        // PROTEÇÃO ANTI-AVALANCHE:
+                        // Em um ciclo de 250ms é fisicamente impossível o celular tirar mais de 2 fotos reais.
+                        // Se aparecerem > 2 fotos "novas" de uma só vez (ex: reconexão, montagem de SD card ou troca de pasta),
+                        // catalogamos todas imediatamente na memória como vistas para NUNCA puxar a galeria inteira de uma vez!
+                        if new_unseen.len() > 2 {
+                            log::warn!(
+                                "Detectado lote de {} fotos pré-existentes no celular; catalogando na base para evitar disparos em massa.",
+                                new_unseen.len()
+                            );
+                            let mut seen = state.seen_adb_photos.lock().await;
+                            for (_, fname) in new_unseen {
+                                seen.insert(fname);
+                            }
+                            let interval = adb_conf.poll_interval_ms.clamp(150, 5000);
+                            sleep(Duration::from_millis(interval)).await;
+                            continue;
+                        }
+
+                        // Marca IMEDIATAMENTE como vistas antes de puxar ou disparar câmeras!
+                        // Isso impede que uma foto ainda sendo salva no flash seja detectada repetidamente nos ciclos seguintes.
+                        {
+                            let mut seen = state.seen_adb_photos.lock().await;
+                            for (_, fname) in &new_unseen {
+                                seen.insert(fname.clone());
+                            }
+                        }
+
+                        // Ordem cronológica caso 2 fotos tenham sido tiradas muito próximas
                         new_unseen.reverse();
 
                         for (dir_path, filename) in new_unseen {
                             log::info!("📸 NOVA FOTO DETECTADA DO CELULAR: {}/{}", dir_path, filename);
 
-                            // Descobre onde salvar (sessão ativa ou pasta de testes)
                             let session_opt = state.current_session.read().await.clone();
                             let (target_dir, current_idx) = match session_opt {
                                 Some(ref s) if s.is_active => {
@@ -412,14 +604,14 @@ impl AdbManager {
 
                             let _ = tokio::fs::create_dir_all(&target_dir).await;
 
-                            // DISPARO SIMULTÂNEO IMEDIATO: Dispara em paralelo todas as outras câmeras ativas no instante da detecção
+                            // DISPARO SIMULTÂNEO IMEDIATO (exatamente 1 vez por foto detectada)
                             if let Some(ref session_meta) = session_opt {
                                 if session_meta.is_active {
                                     let s_path = crate::ffmpeg::FfmpegManager::resolve_path(&session_meta.session_path);
                                     let app_h = app_handle.clone();
                                     let state_c = state.clone();
                                     let ts_str = chrono::Local::now().format("%Y%m%d_%H%M%S%.3f").to_string();
-                                    tokio::spawn(async move {
+                                    tauri::async_runtime::spawn(async move {
                                         let cameras_list: Vec<_> = {
                                             let c_map = state_c.cameras.read().await;
                                             c_map.values().cloned().collect()
@@ -435,7 +627,7 @@ impl AdbManager {
                                                 let app_clone = app_h.clone();
                                                 let cam_clone = cam.clone();
                                                 let state_inner = state_c.clone();
-                                                tokio::spawn(async move {
+                                                tauri::async_runtime::spawn(async move {
                                                     match crate::ffmpeg::FfmpegManager::capture_snapshot_frame(&cam_clone.id, &cam_clone.source, is_rtsp, &snapshot_file).await {
                                                         Ok(()) => {
                                                             if let Ok(meta) = tokio::fs::metadata(&snapshot_file).await {
@@ -487,9 +679,6 @@ impl AdbManager {
                                 }
                             }
 
-                            // Aguarda 200ms para permitir que o encoder JPEG/HDR da câmera do Android finalize a escrita em disco
-                            tokio::time::sleep(Duration::from_millis(200)).await;
-
                             let clean_name = std::path::Path::new(&filename)
                                 .file_stem()
                                 .and_then(|s| s.to_str())
@@ -500,123 +689,110 @@ impl AdbManager {
                             let local_target_path = target_dir.join(&local_filename);
                             let tmp_path = target_dir.join(format!("{}.tmp", &local_filename));
 
-                            // Executa adb pull para arquivo temporário
-                            let pull_res = Self::adb_cmd(current_serial.as_deref())
-                                .args(["pull", &remote_full_path, tmp_path.to_str().unwrap_or("")])
-                                .output()
-                                .await;
+                            // Aguarda e faz até 6 tentativas (200ms ~ 300ms) caso o app de câmera do celular ainda esteja finalizando a escrita JPEG/HDR
+                            let mut imported_ok = false;
+                            for attempt in 0..6 {
+                                sleep(Duration::from_millis(if attempt == 0 { 180 } else { 280 })).await;
 
-                            match pull_res {
-                                Ok(res) if res.status.success() => {
-                                    let mut is_valid_image = false;
-                                    let mut file_bytes = Vec::new();
+                                let pull_res = Self::adb_cmd(current_serial.as_deref())
+                                    .args(["pull", &remote_full_path, tmp_path.to_str().unwrap_or("")])
+                                    .output()
+                                    .await;
 
-                                    if let Ok(bytes) = tokio::fs::read(&tmp_path).await {
-                                        file_bytes = bytes;
-                                        let len = file_bytes.len();
-                                        // Mínimo de 4KB para uma foto real do celular
-                                        if len > 4096 {
-                                            let lower = filename.to_lowercase();
-                                            if lower.ends_with(".png") {
-                                                // PNG deve terminar com o chunk IEND (0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82)
-                                                is_valid_image = len >= 8 && &file_bytes[len - 4..] == b"IEND" || &file_bytes[len - 8..len - 4] == b"IEND";
-                                            } else {
-                                                // JPEG padrão: deve começar com SOI (0xFF, 0xD8) e terminar com EOI (0xFF, 0xD9)
-                                                // Alguns firmwares adicionam até 4 bytes de padding nulo no final
-                                                let has_soi = file_bytes[0] == 0xFF && file_bytes[1] == 0xD8;
-                                                let mut has_eoi = false;
-                                                for i in 1..=8.min(len) {
-                                                    if file_bytes[len - i] == 0xD9 && file_bytes[len - i - 1] == 0xFF {
-                                                        has_eoi = true;
-                                                        break;
+                                if let Ok(res) = pull_res {
+                                    if res.status.success() {
+                                        if let Ok(file_bytes) = tokio::fs::read(&tmp_path).await {
+                                            let len = file_bytes.len();
+                                            let mut is_valid_image = false;
+                                            if len > 4096 {
+                                                let lower = filename.to_lowercase();
+                                                if lower.ends_with(".png") {
+                                                    is_valid_image = len >= 8
+                                                        && (&file_bytes[len - 4..] == b"IEND"
+                                                            || &file_bytes[len - 8..len - 4] == b"IEND");
+                                                } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                                                    let has_soi = file_bytes[0] == 0xFF && file_bytes[1] == 0xD8;
+                                                    let mut has_eoi = false;
+                                                    for i in 1..=8.min(len) {
+                                                        if file_bytes[len - i] == 0xD9 && file_bytes[len - i - 1] == 0xFF {
+                                                            has_eoi = true;
+                                                            break;
+                                                        }
                                                     }
+                                                    is_valid_image = has_soi && has_eoi;
+                                                } else {
+                                                    is_valid_image = true;
                                                 }
-                                                is_valid_image = has_soi && has_eoi;
+                                            }
+
+                                            if is_valid_image {
+                                                let size_bytes = len as u64;
+                                                let _ = tokio::fs::rename(&tmp_path, &local_target_path).await;
+
+                                                let preview_url = {
+                                                    use base64::prelude::*;
+                                                    Some(format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&file_bytes)))
+                                                };
+
+                                                let event = AdbPhotoEvent {
+                                                    filename: local_filename.clone(),
+                                                    local_path: local_target_path.to_string_lossy().to_string(),
+                                                    timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                                                    snapshot_index: current_idx,
+                                                    size_bytes,
+                                                    preview_url,
+                                                    remote_filename: Some(filename.clone()),
+                                                };
+
+                                                let _ = app_handle.emit("adb-new-photo", &event);
+                                                log::info!(
+                                                    "Foto do celular importada com sucesso: {} ({} KB) [Snapshot #{}]",
+                                                    filename,
+                                                    size_bytes / 1024,
+                                                    current_idx
+                                                );
+                                                imported_ok = true;
+                                                break;
                                             }
                                         }
                                     }
-
-                                    if is_valid_image {
-                                        let size_bytes = file_bytes.len() as u64;
-
-                                        // Renomeia o arquivo temporário para o destino final
-                                        let _ = tokio::fs::rename(&tmp_path, &local_target_path).await;
-
-                                        // Marca como vista SOMENTE se o arquivo for 100% completo e íntegro
-                                        state.seen_adb_photos.lock().await.insert(filename.clone());
-
-                                        let preview_url = {
-                                            use base64::prelude::*;
-                                            Some(format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&file_bytes)))
-                                        };
-
-                                        let event = AdbPhotoEvent {
-                                            filename: local_filename,
-                                            local_path: local_target_path.to_string_lossy().to_string(),
-                                            timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
-                                            snapshot_index: current_idx,
-                                            size_bytes,
-                                            preview_url,
-                                        };
-
-                                        // Emite para o Frontend Tauri (atualiza o Live Monitoring imediatamente!)
-                                        let _ = app_handle.emit("adb-new-photo", &event);
-                                        log::info!("Foto do celular importada com sucesso: {} ({} KB) [Snapshot #{}]", filename, size_bytes / 1024, current_idx);
-                                    } else {
-                                        // Arquivo ainda está sendo salvo pelo aplicativo de câmera do celular (gravando buffers no flash).
-                                        // Remove o tmp e NÃO marca como vista — será puxado completamente no próximo ciclo sem perda de fotos!
-                                        let _ = tokio::fs::remove_file(&tmp_path).await;
-                                        log::info!("Foto {} ainda em gravação no celular (incompleta ou gravando), tentará novamente no próximo ciclo.", filename);
-                                    }
                                 }
-                                Ok(res) => {
-                                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                                    let err_txt = String::from_utf8_lossy(&res.stderr).to_string();
-                                    log::warn!("Falha temporária no adb pull de {}: {}. Tentará no próximo ciclo.", filename, err_txt);
-                                    if state.is_session_active.load(Ordering::SeqCst) {
-                                        crate::notifications::NotificationsManager::notify(
-                                            Some(&app_handle),
-                                            &state,
-                                            "🚨 Erro na Captura ADB (Celular)",
-                                            &format!(
-                                                "Falha ao transferir a foto '{}' do celular via ADB: {}. Verifique a conexão USB/Wi-Fi.",
-                                                filename,
-                                                err_txt.trim()
-                                            ),
-                                            "error",
-                                            "adb_error",
-                                            Some("adb_pull_failure"),
-                                        )
-                                        .await;
-                                    }
-                                }
-                                Err(e) => {
-                                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                                    if state.is_session_active.load(Ordering::SeqCst) {
-                                        crate::notifications::NotificationsManager::notify(
-                                            Some(&app_handle),
-                                            &state,
-                                            "🚨 Erro de Execução ADB",
-                                            &format!("Não foi possível executar adb pull para '{}': {}", filename, e),
-                                            "error",
-                                            "adb_error",
-                                            Some("adb_exec_failure"),
-                                        )
-                                        .await;
-                                    }
-                                }
+                                let _ = tokio::fs::remove_file(&tmp_path).await;
+                            }
+
+                            if !imported_ok {
+                                log::warn!("Não foi possível transferir a foto completa '{}' após múltiplas tentativas.", filename);
                             }
                         }
                     }
                     Err(e) => {
-                        log::debug!("Erro no polling ADB: {}", e);
-                        if state.is_session_active.load(Ordering::SeqCst) {
+                        consecutive_errors += 1;
+                        log::debug!("Falha temporária no polling ADB (tentativa #{}): {}", consecutive_errors, e);
+
+                        // Tenta reconectar automaticamente via USB ou Wi-Fi
+                        if consecutive_errors >= 2 {
+                            let reconnected = Self::try_auto_reconnect(&state).await;
+                            if reconnected.is_some() {
+                                // Se reconectou, re-sincroniza a baseline para não puxar fotos acumuladas durante a queda
+                                baseline_initialized = false;
+                                consecutive_errors = 0;
+                                continue;
+                            }
+                        }
+
+                        // Só emite alerta desktop se o celular estava REALMENTE conectado e caiu por vários ciclos seguidos durante sessão ativa
+                        if state.is_session_active.load(Ordering::SeqCst)
+                            && baseline_initialized
+                            && consecutive_errors >= 8
+                            && !notified_disconnect
+                        {
+                            notified_disconnect = true;
                             crate::notifications::NotificationsManager::notify(
                                 Some(&app_handle),
                                 &state,
                                 "🚨 Perda de Conexão ADB (Celular)",
                                 &format!(
-                                    "A comunicação com o celular Android falhou durante a sessão ativa: {}. Verifique o cabo USB ou a rede Wi-Fi.",
+                                    "A comunicação com o celular Android caiu durante a sessão ativa ({}). Tentando reconexão automática via USB/Wi-Fi...",
                                     e
                                 ),
                                 "error",
@@ -625,14 +801,13 @@ impl AdbManager {
                             )
                             .await;
                         }
+
+                        sleep(Duration::from_millis(1000)).await;
+                        continue;
                     }
                 }
 
-                let interval = {
-                    let adb_conf = state.adb_config.read().await;
-                    if adb_conf.poll_interval_ms < 50 { 250 } else { adb_conf.poll_interval_ms }
-                };
-
+                let interval = adb_conf.poll_interval_ms.clamp(150, 5000);
                 sleep(Duration::from_millis(interval)).await;
             }
 
@@ -640,7 +815,7 @@ impl AdbManager {
         });
     }
 
-    /// Executa `adb shell ls -t -1` em múltiplos caminhos do Android
+    /// Executa `adb shell ls -t -1` nas pastas ativas e retorna apenas as fotos mais recentes de cada pasta
     pub async fn list_remote_files_multi(paths: &[String], serial: Option<&str>) -> Result<Vec<(String, String)>, String> {
         let mut results = Vec::new();
         let mut checked = HashSet::new();
@@ -662,6 +837,7 @@ impl AdbManager {
                 Ok(out) => {
                     if out.status.success() {
                         let stdout = String::from_utf8_lossy(&out.stdout);
+                        let mut per_dir_count = 0usize;
                         for line in stdout.lines() {
                             let f = line.trim();
                             if !f.is_empty()
@@ -679,6 +855,12 @@ impl AdbManager {
                                     || lower.ends_with(".dng")
                                 {
                                     results.push((p_clean.to_string(), f.to_string()));
+                                    per_dir_count += 1;
+                                    // `ls -t -1` já ordena das mais recentes para as mais antigas.
+                                    // Limitar às 25 mais recentes evita transferir/processar milhares de fotos antigas da galeria.
+                                    if per_dir_count >= 25 {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -688,6 +870,7 @@ impl AdbManager {
                         if lower_err.contains("no devices")
                             || lower_err.contains("device offline")
                             || lower_err.contains("device not found")
+                            || lower_err.contains("more than one device")
                             || lower_err.contains("unauthorized")
                             || lower_err.contains("closed")
                         {
@@ -712,4 +895,5 @@ impl AdbManager {
         Ok(results)
     }
 }
+
 

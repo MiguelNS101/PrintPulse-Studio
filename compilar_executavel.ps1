@@ -51,7 +51,7 @@ if (-not (Test-Path "src-tauri\icons\icon.ico")) {
 }
 
 # 4. Verificar se o compilador Rust está presente
-Write-Host "`n[3/3] Compilando executável nativo em Rust..." -ForegroundColor Cyan
+Write-Host "`n[3/3] Preparando ambiente C++ / Windows SDK e compilando executável Rust..." -ForegroundColor Cyan
 
 $hasCargo = [bool](Get-Command cargo -ErrorAction SilentlyContinue)
 if (-not $hasCargo -and (Test-Path "$cargoBin\cargo.exe")) {
@@ -68,35 +68,160 @@ if (-not $hasCargo) {
     exit 1
 }
 
-# 5. Compilar com Cargo Release direto no diretório src-tauri
-Write-Host "Iniciando compilação otimizada do executável via Cargo..." -ForegroundColor Yellow
-Push-Location "src-tauri"
-cargo build --release
-$cargoExitCode = $LASTEXITCODE
-Pop-Location
+# 4.1 Carregar automaticamente o ambiente do Visual Studio C++ (vcvars64.bat) se disponível
+$vcvarsCandidates = @(
+    "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+    "C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\VC\Auxiliary\Build\vcvars64.bat"
+)
 
-if ($cargoExitCode -ne 0) {
+$vswherePath = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $vswherePath) {
+    $vsInstallDir = & $vswherePath -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+    if ($vsInstallDir) {
+        $detectedVcvars = Join-Path $vsInstallDir "VC\Auxiliary\Build\vcvars64.bat"
+        $vcvarsCandidates = @($detectedVcvars) + $vcvarsCandidates
+    }
+}
+
+foreach ($vcvars in $vcvarsCandidates) {
+    if ($vcvars -and (Test-Path $vcvars)) {
+        Write-Host "  -> Carregando variáveis de compilação do Visual Studio ($vcvars)..." -ForegroundColor DarkCyan
+        $envVars = cmd.exe /c "`"$vcvars`" >nul 2>&1 && set"
+        foreach ($line in $envVars) {
+            if ($line -match "^([^=]+)=(.*)$") {
+                [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], "Process")
+            }
+        }
+        break
+    }
+}
+
+# 4.2 Localizar explicitamente o RC.EXE (Windows SDK Resource Compiler) para evitar erro no tauri-winres
+if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+    $kitRoots = @(
+        "C:\Program Files (x86)\Windows Kits\10",
+        "C:\Program Files\Windows Kits\10",
+        "D:\Windows Kits\10",
+        "D:\Program Files (x86)\Windows Kits\10",
+        "C:\Program Files (x86)\Windows Kits\8.1"
+    )
+    foreach ($root in $kitRoots) {
+        $binPath = Join-Path $root "bin"
+        if (Test-Path $binPath) {
+            $foundRc = Get-ChildItem -Path $binPath -Filter "rc.exe" -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match "\\x64\\rc\.exe$" -or $_.FullName -match "\\x86\\rc\.exe$" } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+
+            if ($foundRc) {
+                $rcDir = $foundRc.DirectoryName
+                $env:Path = "$rcDir;$env:Path"
+                $env:RC = $foundRc.FullName
+                $env:RC_x86_64_pc_windows_msvc = $foundRc.FullName
+                Write-Host "  -> Windows SDK Resource Compiler (rc.exe) configurado: $($foundRc.FullName)" -ForegroundColor Green
+
+                $incPath = Join-Path $root "Include"
+                if (Test-Path $incPath) {
+                    $latestInc = Get-ChildItem -Path $incPath -Directory -ErrorAction SilentlyContinue |
+                        Sort-Object Name -Descending |
+                        Select-Object -First 1
+                    if ($latestInc) {
+                        $um = Join-Path $latestInc.FullName "um"
+                        $shared = Join-Path $latestInc.FullName "shared"
+                        $ucrt = Join-Path $latestInc.FullName "ucrt"
+                        $winrt = Join-Path $latestInc.FullName "winrt"
+                        $env:INCLUDE = "$um;$shared;$ucrt;$winrt;$env:INCLUDE"
+                    }
+                }
+                break
+            }
+        }
+    }
+}
+
+if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue) -and -not $env:RC) {
+    Write-Host "  -> [INFO] Windows SDK rc.exe não encontrado no PATH; o build.rs usará o compilador de recursos nativo embutido em Rust." -ForegroundColor Yellow
+}
+
+# 5. Compilar Executável Standalone (.exe) + Instaladores (.exe NSIS / .msi) via Tauri v2 CLI
+Write-Host "Iniciando compilação de Release (Executável Portátil + Instalador Windows)..." -ForegroundColor Yellow
+
+if (Test-Path "node_modules\@tauri-apps\cli\tauri.js") {
+    node "node_modules\@tauri-apps\cli\tauri.js" build
+    $buildExitCode = $LASTEXITCODE
+} else {
+    npx tauri build
+    $buildExitCode = $LASTEXITCODE
+}
+
+# Fallback: se o empacotador NSIS/WiX falhar por falta de internet no 1º download, garante que o .exe standalone seja compilado
+$exePath = "src-tauri\target\release\printpulse-studio.exe"
+if (-not (Test-Path $exePath)) {
+    Write-Host "`nExecutando compilação direta via Cargo Release para garantir o .exe standalone..." -ForegroundColor Yellow
+    Push-Location "src-tauri"
+    cargo build --release
+    $buildExitCode = $LASTEXITCODE
+    Pop-Location
+}
+
+if (-not (Test-Path $exePath)) {
     Write-Host "`n[ERRO] Ocorreu um erro durante a compilação do código Rust." -ForegroundColor Red
     Write-Host "Verifique os logs exibidos acima para identificar a causa." -ForegroundColor Yellow
     Read-Host "Pressione ENTER para fechar"
     exit 1
 }
 
-# 6. Sucesso! Localizar e abrir o .exe
-$exePath = "src-tauri\target\release\printpulse-studio.exe"
-if (Test-Path $exePath) {
-    Write-Host "`n==============================================================================" -ForegroundColor Green
-    Write-Host "                  COMPILAÇÃO CONCLUÍDA COM SUCESSO!" -ForegroundColor Green
-    Write-Host "==============================================================================" -ForegroundColor Green
-    Write-Host "O seu executável nativo do Windows foi gerado com sucesso em:" -ForegroundColor White
-    Write-Host "   $exePath" -ForegroundColor Cyan
-    Write-Host ""
-    Write-Host "Abrindo a pasta do executável no Windows Explorer..." -ForegroundColor Green
-    explorer.exe "src-tauri\target\release"
-} else {
-    Write-Host "`n[AVISO] Compilação finalizada, verifique a pasta 'src-tauri\target\release\'." -ForegroundColor Yellow
-    explorer.exe "src-tauri\target\release"
+# 6. Organizar o Executável Standalone e os Instaladores tanto em 'src-tauri\target\release' quanto em 'Release_Pronto'
+$releaseDir = "src-tauri\target\release"
+$cleanReleaseDir = "Release_Pronto"
+if (-not (Test-Path $cleanReleaseDir)) {
+    New-Item -ItemType Directory -Path $cleanReleaseDir -Force | Out-Null
 }
+
+# Copia o .exe standalone limpo (sem os arquivos temporários do Cargo) para Release_Pronto
+Copy-Item -Path $exePath -Destination (Join-Path $cleanReleaseDir "PrintPulse-Studio-Portable.exe") -Force
+
+# Procura instaladores NSIS (-setup.exe) e MSI (.msi) gerados em bundle\ e copia para release\ e Release_Pronto\
+$nsisInstallers = Get-ChildItem -Path "$releaseDir\bundle\nsis\*.exe" -ErrorAction SilentlyContinue
+foreach ($inst in $nsisInstallers) {
+    Copy-Item -Path $inst.FullName -Destination (Join-Path $releaseDir $inst.Name) -Force
+    Copy-Item -Path $inst.FullName -Destination (Join-Path $cleanReleaseDir "PrintPulse-Studio-Setup.exe") -Force
+}
+
+$msiInstallers = Get-ChildItem -Path "$releaseDir\bundle\msi\*.msi" -ErrorAction SilentlyContinue
+foreach ($msi in $msiInstallers) {
+    Copy-Item -Path $msi.FullName -Destination (Join-Path $releaseDir $msi.Name) -Force
+    Copy-Item -Path $msi.FullName -Destination (Join-Path $cleanReleaseDir "PrintPulse-Studio-Installer.msi") -Force
+}
+
+Write-Host "`n==============================================================================" -ForegroundColor Green
+Write-Host "                  COMPILAÇÃO CONCLUÍDA COM SUCESSO!" -ForegroundColor Green
+Write-Host "==============================================================================" -ForegroundColor Green
+Write-Host ""
+Write-Host "1) PASTA LIMPA (Somente o .EXE Portátil + Instaladores prontos para uso):" -ForegroundColor Cyan
+Write-Host "   $(Resolve-Path $cleanReleaseDir)" -ForegroundColor White
+Write-Host "   -> PrintPulse-Studio-Portable.exe (100% Standalone: você pode copiar só ele para qualquer lugar!)" -ForegroundColor Green
+if ($nsisInstallers) {
+    Write-Host "   -> PrintPulse-Studio-Setup.exe    (Instalador Oficial Windows NSIS)" -ForegroundColor Green
+}
+if ($msiInstallers) {
+    Write-Host "   -> PrintPulse-Studio-Installer.msi (Instalador Oficial Windows MSI)" -ForegroundColor Green
+}
+Write-Host ""
+Write-Host "2) PASTA DE BUILD DO CARGO (src-tauri\target\release):" -ForegroundColor Cyan
+Write-Host "   $(Resolve-Path $releaseDir)" -ForegroundColor White
+Write-Host "   (Nota: os arquivos .d, .pdb e pastas deps/build são apenas cache de compilação do Rust;" -ForegroundColor DarkGray
+Write-Host "    o arquivo printpulse-studio.exe NÃO precisa deles para rodar!)" -ForegroundColor DarkGray
+Write-Host ""
+Write-Host "Abrindo as pastas no Windows Explorer..." -ForegroundColor Green
+explorer.exe $cleanReleaseDir
+explorer.exe $releaseDir
 
 Write-Host ""
 Read-Host "Pressione ENTER para fechar esta janela"
+

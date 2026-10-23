@@ -151,7 +151,7 @@ impl NotificationsManager {
         let level_owned = level.to_string();
         let play_sound = cfg.sound_enabled;
 
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             Self::dispatch_native_os_toast(&title_owned, &body_owned, &level_owned, play_sound).await;
         });
 
@@ -269,7 +269,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             return;
         }
 
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             log::info!("🛡️ Daemon de Monitoramento em Segundo Plano (Impressora & Câmeras) iniciado.");
             let mut last_printer_state = String::new();
             let mut shutdown_rx = state.shutdown_tx.subscribe();

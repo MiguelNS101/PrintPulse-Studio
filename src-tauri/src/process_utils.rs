@@ -66,32 +66,81 @@ pub fn force_kill_all_registered_pids() {
     for pid in pids {
         kill_pid_tree_sync(pid);
     }
+}
 
-    // Encerra o daemon do ADB no Windows caso tenha herdado handles de diretório da sessão
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("adb")
-            .arg("kill-server")
-            .creation_flags(0x08000000)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
+/// Resolve o caminho do executável `adb` (verifica PATH e locais padrão do Android SDK / Platform-Tools no Windows)
+pub fn resolve_adb_binary() -> String {
+    static ADB_PATH: OnceLock<String> = OnceLock::new();
+    ADB_PATH
+        .get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                // 1. Verifica se `adb` já responde diretamente pelo PATH do sistema
+                if let Ok(status) = std::process::Command::new("adb")
+                    .arg("version")
+                    .creation_flags(0x08000000)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                {
+                    if status.success() {
+                        return "adb".to_string();
+                    }
+                }
+
+                // 2. Procura nos diretórios mais comuns do Windows
+                let mut candidates = Vec::new();
+                if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                    candidates.push(format!(r"{}\Android\Sdk\platform-tools\adb.exe", local_app_data));
+                }
+                if let Ok(user_profile) = std::env::var("USERPROFILE") {
+                    candidates.push(format!(r"{}\AppData\Local\Android\Sdk\platform-tools\adb.exe", user_profile));
+                    candidates.push(format!(r"{}\platform-tools\adb.exe", user_profile));
+                }
+                candidates.push(r"C:\platform-tools\adb.exe".to_string());
+                candidates.push(r"C:\Android\platform-tools\adb.exe".to_string());
+                candidates.push(r"C:\Android\Sdk\platform-tools\adb.exe".to_string());
+
+                for path in candidates {
+                    if std::path::Path::new(&path).exists() {
+                        return path;
+                    }
+                }
+            }
+            "adb".to_string()
+        })
+        .clone()
 }
 
 /// Cria uma nova instância de `tokio::process::Command` configurada para:
 /// 1. Não exibir janelas de console no Windows (CREATE_NO_WINDOW = 0x08000000)
-/// 2. Matar automaticamente o subprocesso caso o handle seja descartado (`kill_on_drop(true)`)
-/// 3. Usar o diretório temporário do sistema como working directory padrão para nunca bloquear pastas de projetos
+/// 2. Aplicar BELOW_NORMAL_PRIORITY_CLASS (0x00004000) apenas a processos pesados de vídeo (ffmpeg/ffprobe),
+///    mantendo prioridade normal para o `adb` para não atrasar reconhecimento USB/Wi-Fi
+/// 3. Matar automaticamente o subprocesso caso o handle seja descartado (`kill_on_drop(true)`)
+/// 4. Usar o diretório temporário do sistema como working directory padrão para nunca bloquear pastas de projetos
 pub fn create_async_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
+    let resolved_prog = if program.eq_ignore_ascii_case("adb") {
+        resolve_adb_binary()
+    } else {
+        program.to_string()
+    };
+
+    let mut cmd = Command::new(&resolved_prog);
     cmd.kill_on_drop(true);
     let _ = cmd.current_dir(std::env::temp_dir());
     #[cfg(target_os = "windows")]
     {
-        cmd.creation_flags(0x08000000);
+        let prog_lower = program.to_lowercase();
+        if prog_lower.contains("ffmpeg") || prog_lower.contains("ffprobe") {
+            // CREATE_NO_WINDOW (0x08000000) | BELOW_NORMAL_PRIORITY_CLASS (0x00004000)
+            cmd.creation_flags(0x08000000 | 0x00004000);
+        } else {
+            // CREATE_NO_WINDOW (0x08000000) em prioridade normal para adb / utilitários rápidos
+            cmd.creation_flags(0x08000000);
+        }
     }
     cmd
 }
+
 

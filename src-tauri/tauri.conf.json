@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "com.printpulse.studio",
   "build": {
-    "beforeBuildCommand": "node ../node_modules/vite/bin/vite.js build",
+    "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -34,6 +34,15 @@
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "both"
+      }
+    }
   }
 }
+

@@ -57,7 +57,10 @@ pub async fn enable_adb_tcpip(port: Option<u16>) -> Result<String, String> {
 /// Dispara o obturador do aplicativo de câmera no celular via ADB
 #[tauri::command]
 pub async fn trigger_adb_shutter(state: State<'_, Arc<AppState>>) -> Result<String, String> {
-    let serial = state.adb_active_serial.read().await.clone();
+    let mut serial = state.adb_active_serial.read().await.clone();
+    if serial.is_none() {
+        serial = AdbManager::try_auto_reconnect(&state).await;
+    }
     AdbManager::trigger_shutter(serial.as_deref()).await
 }
 
@@ -68,7 +71,10 @@ pub async fn test_adb_photo_capture(
     state: State<'_, Arc<AppState>>,
     remote_path: Option<String>,
 ) -> Result<AdbPhotoEvent, String> {
-    let serial = state.adb_active_serial.read().await.clone();
+    let mut serial = state.adb_active_serial.read().await.clone();
+    if serial.is_none() {
+        serial = AdbManager::try_auto_reconnect(&state).await;
+    }
 
     // 1. Envia sinal de disparo para o celular
     let _ = AdbManager::trigger_shutter(serial.as_deref()).await;
@@ -90,13 +96,20 @@ pub async fn test_adb_photo_capture(
 
     let event = AdbManager::pull_latest_photo(&target_dir, remote_path.as_deref(), idx, serial.as_deref()).await?;
 
-    // Registra nos vistos para não puxar duplicado
-    state.seen_adb_photos.lock().await.insert(event.filename.clone());
+    // Registra tanto o nome remoto original quanto o nome local em seen_adb_photos para o polling worker não puxar duplicado
+    {
+        let mut seen = state.seen_adb_photos.lock().await;
+        seen.insert(event.filename.clone());
+        if let Some(ref rem) = event.remote_filename {
+            seen.insert(rem.clone());
+        }
+    }
 
     // Emite para o frontend
     let _ = app.emit("adb-new-photo", &event);
     Ok(event)
 }
+
 
 /// Inicia o monitoramento inteligente e contínuo de fotos do celular via ADB
 #[tauri::command]
@@ -348,7 +361,7 @@ pub async fn trigger_manual_snapshot(
             let ts = timestamp_str.clone();
             let app_h = app.clone();
             let state_c = (*state).clone();
-            tokio::spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 let cam_dir = s_dir.join(format!("fotos_{}", cam.id));
                 let filename = format!("{}_frame_{:05}_{}.jpg", cam.id, idx, ts);
                 let snapshot_file = cam_dir.join(&filename);
@@ -488,8 +501,8 @@ pub async fn list_session_photos(session_path: String) -> Result<Vec<SessionPhot
                                         .map(|d| d.as_secs())
                                         .unwrap_or(0);
 
-                                    // Para os primeiros 60 frames, gera preview em base64 direto
-                                    let preview_url = if items.len() < 60 && size > 0 && size < 1_500_000 {
+                                    // Para os primeiros 8 frames leves, gera preview em base64 direto (os demais são carregados sob demanda)
+                                    let preview_url = if items.len() < 8 && size > 0 && size < 600_000 {
                                         tokio::fs::read(&fpath).await.ok().map(|b| {
                                             format!("data:image/jpeg;base64,{}", base64::prelude::BASE64_STANDARD.encode(&b))
                                         })
@@ -535,12 +548,18 @@ pub async fn get_photo_data_url(file_path: String) -> Result<String, String> {
     Ok(format!("data:{};base64,{}", mime, base64::prelude::BASE64_STANDARD.encode(&bytes)))
 }
 
-/// Carrega um vídeo MP4 do disco local e converte em Data URL base64 para reprodução em Blob URL no WebView2 (sem manter lock no arquivo)
+/// Carrega um vídeo MP4 do disco local e converte em Data URL base64 para reprodução em Blob URL no WebView2 (com proteção de RAM)
 #[tauri::command]
 pub async fn get_video_data_url(file_path: String) -> Result<String, String> {
     let p = FfmpegManager::resolve_path(&file_path);
     if !p.exists() {
         return Err(format!("Arquivo de vídeo não encontrado: {}", p.display()));
+    }
+    let meta = tokio::fs::metadata(&p)
+        .await
+        .map_err(|e| format!("Erro ao ler metadados do vídeo: {}", e))?;
+    if meta.len() > 150 * 1024 * 1024 {
+        return Err("Vídeo acima de 150 MB: usando stream direto do disco para economizar memória RAM.".into());
     }
     let bytes = tokio::fs::read(&p)
         .await
@@ -831,7 +850,12 @@ pub async fn list_projects(state: State<'_, Arc<AppState>>) -> Result<Vec<Projec
                                     if let Ok(m) = v.metadata().await {
                                         total_size += m.len();
                                         let vname = v.file_name().to_string_lossy().to_string();
-                                        if m.len() > 256 && !vname.starts_with("fixed_") && !vname.ends_with("_fixing_tmp.mp4") {
+                                        if m.len() > 256
+                                            && m.len() < 150 * 1024 * 1024
+                                            && !vname.starts_with("fixed_")
+                                            && !vname.starts_with("_tmp_")
+                                            && !vname.ends_with("_fixing_tmp.mp4")
+                                        {
                                             rendered_videos.push(format!("videos_brutos/{}", vname));
                                         }
                                     }
@@ -840,7 +864,10 @@ pub async fn list_projects(state: State<'_, Arc<AppState>>) -> Result<Vec<Projec
                         }
                     } else if let Some(ext) = sub_path.extension().and_then(|s| s.to_str()) {
                         let ext_l = ext.to_lowercase();
-                        if (ext_l == "mp4" || ext_l == "mkv") && !sub_name.ends_with("_fixing_tmp.mp4") {
+                        if (ext_l == "mp4" || ext_l == "mkv")
+                            && !sub_name.starts_with("_tmp_")
+                            && !sub_name.ends_with("_fixing_tmp.mp4")
+                        {
                             if let Ok(m) = sub.metadata().await {
                                 total_size += m.len();
                                 if m.len() > 128 {

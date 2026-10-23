@@ -292,7 +292,7 @@ impl CameraManager {
         let app_clone = app.clone();
 
         // Task de leitura e emissão de frames JPEG + cache em memória para disparo instantâneo (<1ms)
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             use tokio::io::AsyncReadExt;
             use base64::prelude::*;
 
@@ -327,7 +327,7 @@ impl CameraManager {
             let cam_id_err = camera_id.clone();
             let app_err = app.clone();
             let state_err = state.clone();
-            tokio::spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 use tokio::io::AsyncBufReadExt;
                 let mut err_reader = tokio::io::BufReader::new(err_pipe).lines();
                 while let Ok(Some(line)) = err_reader.next_line().await {

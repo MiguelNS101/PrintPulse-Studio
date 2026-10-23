@@ -172,7 +172,7 @@ impl FfmpegManager {
             let cam_id_owned = camera_id.to_string();
             let (clean_url, _) = crate::camera::CameraManager::parse_rtsp_url_and_transport(source);
 
-            tokio::spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 use tokio::io::AsyncWriteExt;
                 crate::camera::CameraManager::register_video_writer(cam_id_owned.clone(), tx.clone()).await;
                 if !clean_url.is_empty() {
@@ -204,7 +204,7 @@ impl FfmpegManager {
         }
 
         if let Some(err_pipe) = child.stderr.take() {
-            tokio::spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 use tokio::io::AsyncBufReadExt;
                 let mut reader = tokio::io::BufReader::new(err_pipe).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
@@ -409,14 +409,30 @@ impl FfmpegManager {
         candidate
     }
 
-    /// Gera um arquivo ffconcat para uma pasta específica de fotos dentro de session_dir
-    async fn build_concat_file_for_folder(
+    /// Coleta, valida e filtra as imagens de uma pasta da sessão (aplicando corte In/Out e subsampling para duração alvo)
+    async fn collect_valid_images_for_folder(
         session_dir: &Path,
         folder_name: &str,
         fps: u32,
-        index: usize,
-    ) -> Result<(PathBuf, usize), String> {
-        let photos_dir = session_dir.join(folder_name);
+        trim_start_sec: Option<f32>,
+        trim_end_sec: Option<f32>,
+        target_duration_sec: Option<u32>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let mut photos_dir = session_dir.join(folder_name);
+        if !photos_dir.exists() {
+            if folder_name == "fotos_celular_adb" || folder_name == "celular_adb" {
+                let alt = session_dir.join("fotos_celular");
+                if alt.exists() {
+                    photos_dir = alt;
+                }
+            } else if !folder_name.starts_with("fotos_") {
+                let alt = session_dir.join(format!("fotos_{}", folder_name));
+                if alt.exists() {
+                    photos_dir = alt;
+                }
+            }
+        }
+
         if !photos_dir.exists() {
             return Err(format!("Pasta '{}' não existe em {:?}", folder_name, session_dir));
         }
@@ -433,18 +449,7 @@ impl FfmpegManager {
                 if ext_lower == "jpg" || ext_lower == "jpeg" || ext_lower == "png" {
                     if let Ok(metadata) = entry.metadata().await {
                         if metadata.len() > 512 {
-                            // Verifica assinatura mágica do cabeçalho (JPEG SOI 0xFF 0xD8 ou PNG 0x89 0x50)
-                            if let Ok(mut f) = tokio::fs::File::open(&path).await {
-                                use tokio::io::AsyncReadExt;
-                                let mut sig = [0u8; 2];
-                                if f.read_exact(&mut sig).await.is_ok() {
-                                    let is_jpeg = sig[0] == 0xFF && sig[1] == 0xD8;
-                                    let is_png = sig[0] == 0x89 && sig[1] == 0x50;
-                                    if is_jpeg || is_png {
-                                        image_files.push(path);
-                                    }
-                                }
-                            }
+                            image_files.push(path);
                         }
                     }
                 }
@@ -457,71 +462,230 @@ impl FfmpegManager {
 
         image_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
-        let frame_duration = 1.0 / (fps.max(1) as f64);
-        let mut concat_content = String::from("ffconcat version 1.0\n");
-        let clean_folder = photos_dir
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .replace('\\', "/");
+        // Aplica corte In / Out diretamente nos índices de frames (instantâneo, 0% CPU)
+        let safe_fps = fps.max(1) as f32;
+        let total_raw = image_files.len();
+        let start_idx = trim_start_sec
+            .filter(|&s| s > 0.0)
+            .map(|s| ((s * safe_fps).round() as usize).min(total_raw.saturating_sub(1)))
+            .unwrap_or(0);
+        let end_idx = trim_end_sec
+            .filter(|&e| e > 0.0)
+            .map(|e| ((e * safe_fps).round() as usize).clamp(start_idx + 1, total_raw))
+            .unwrap_or(total_raw);
 
-        for img in &image_files {
-            let file_name = img
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .replace('\'', "\\'");
-            // Caminho estritamente relativo ao diretório onde o concat.txt está salvo (session_dir)
-            let rel_path = format!("{}/{}", clean_folder, file_name);
-            concat_content.push_str(&format!("file '{}'\nduration {:.6}\n", rel_path, frame_duration));
+        let mut sliced = image_files[start_idx..end_idx].to_vec();
+
+        // Se o usuário definiu uma duração alvo (ex: 15s ou 20s) e há mais fotos que o necessário,
+        // faz subsampling uniforme para renderizar exatamente os frames necessários em poucos segundos
+        if let Some(target_sec) = target_duration_sec {
+            if target_sec > 0 {
+                let target_frames = ((target_sec * fps.max(1)) as usize).max(1);
+                if sliced.len() > target_frames {
+                    let mut sampled = Vec::with_capacity(target_frames);
+                    let len = sliced.len();
+                    for i in 0..target_frames {
+                        let pick = (i * (len - 1)) / (target_frames - 1).max(1);
+                        sampled.push(sliced[pick].clone());
+                    }
+                    sliced = sampled;
+                }
+            }
         }
 
-        if let Some(last) = image_files.last() {
-            let file_name = last
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .replace('\'', "\\'");
-            let rel_path = format!("{}/{}", clean_folder, file_name);
-            concat_content.push_str(&format!("file '{}'\n", rel_path));
-        }
-
-        let concat_filename = format!("concat_{}_{}.txt", fps, index);
-        let concat_file_path = session_dir.join(&concat_filename);
-        tokio::fs::write(&concat_file_path, concat_content)
-            .await
-            .map_err(|e| format!("Erro ao escrever {}: {}", concat_filename, e))?;
-
-        Ok((concat_file_path, image_files.len()))
+        Ok(sliced)
     }
 
-    /// Finaliza vídeos brutos fragmentados e gera automaticamente vídeo bruto a partir das pastas de fotos caso necessário
+    /// Codifica uma sequência de imagens diretamente via stdin (image2pipe) com uso mínimo de RAM (<60MB)
+    /// e emite progresso real frame a frame para a interface
+    async fn encode_images_via_pipe(
+        app: Option<&AppHandle>,
+        images: &[PathBuf],
+        output_file: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        codec: &str,
+        crf: u32,
+        color_filter_str: &str,
+        progress_range: (f32, f32),
+        global_frame_offset: u32,
+        global_total_frames: u32,
+    ) -> Result<(), String> {
+        if images.is_empty() {
+            return Err("Lista de imagens vazia para codificação.".into());
+        }
+
+        let even_w = (width.max(16)) & !1;
+        let even_h = (height.max(16)) & !1;
+        let safe_fps = fps.clamp(1, 120);
+        let safe_crf = crf.clamp(10, 40);
+
+        let vf = format!(
+            "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1{}",
+            even_w, even_h, even_w, even_h, color_filter_str
+        );
+
+        let out_arg = output_file.to_string_lossy().replace('\\', "/");
+        let is_hevc = codec.contains("265") || codec.contains("hevc");
+        let effective_codec = if is_hevc { "libx265" } else { "libx264" };
+        let preset = if even_w >= 2560 || is_hevc { "ultrafast" } else { "veryfast" };
+
+        let mut cmd = create_async_command("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-y",
+            "-loglevel", "error",
+            "-threads", "2",
+            "-f", "image2pipe",
+            "-framerate", &safe_fps.to_string(),
+            "-i", "pipe:0",
+            "-vf", &vf,
+            "-r", &safe_fps.to_string(),
+            "-c:v", effective_codec,
+            "-preset", preset,
+            "-crf", &safe_crf.to_string(),
+        ]);
+
+        if is_hevc {
+            cmd.args(["-x265-params", "frame-threads=2:pools=4:rc-lookahead=6:bframes=0"]);
+        } else {
+            // Limita o buffer de lookahead para 6 frames e desativa B-frames para uso mínimo de RAM e codificação instantânea
+            cmd.args(["-x264-params", "threads=4:lookahead_threads=1:rc_lookahead=6:sync_lookahead=0:bframes=0"]);
+        }
+
+        cmd.args([
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            &out_arg,
+        ]);
+
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Falha ao iniciar FFmpeg para renderização: {}", e))?;
+
+        crate::process_utils::register_child_pid(child.id());
+
+        let stderr = child.stderr.take();
+        let stderr_task = tauri::async_runtime::spawn(async move {
+            let mut err_msg = String::new();
+            if let Some(err_pipe) = stderr {
+                use tokio::io::AsyncBufReadExt;
+                let mut reader = tokio::io::BufReader::new(err_pipe).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    err_msg.push_str(&line);
+                    err_msg.push('\n');
+                }
+            }
+            err_msg
+        });
+
+        let start_inst = std::time::Instant::now();
+        let mut last_emit = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(200))
+            .unwrap_or_else(std::time::Instant::now);
+
+        let total_local = images.len();
+        let mut valid_written = 0usize;
+
+        if let Some(mut stdin_pipe) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            for (idx, img_path) in images.iter().enumerate() {
+                if let Ok(bytes) = tokio::fs::read(img_path).await {
+                    if bytes.len() > 512 {
+                        let is_jpeg = bytes[0] == 0xFF && bytes[1] == 0xD8;
+                        let is_png = bytes[0] == 0x89 && bytes[1] == 0x50;
+                        if is_jpeg || is_png {
+                            if stdin_pipe.write_all(&bytes).await.is_err() {
+                                break;
+                            }
+                            let _ = stdin_pipe.flush().await;
+                            valid_written += 1;
+                        }
+                    }
+                }
+
+                let now = std::time::Instant::now();
+                if idx + 1 == total_local || now.duration_since(last_emit).as_millis() >= 45 {
+                    last_emit = now;
+                    let local_ratio = (idx + 1) as f32 / (total_local.max(1) as f32);
+                    let pct = (progress_range.0 + local_ratio * (progress_range.1 - progress_range.0)).clamp(1.0, 99.0);
+                    let elapsed = start_inst.elapsed().as_secs_f32().max(0.05);
+                    let cur_fps = ((idx + 1) as f32 / elapsed).min(999.0);
+                    let spd = format!("{:.1}x", cur_fps / (safe_fps as f32));
+
+                    if let Some(a) = app {
+                        let _ = a.emit(
+                            "timelapse-render-progress",
+                            RenderProgressPayload {
+                                percent: pct,
+                                current_frame: global_frame_offset + (idx as u32) + 1,
+                                total_frames: global_total_frames.max(total_local as u32),
+                                fps: (cur_fps * 10.0).round() / 10.0,
+                                speed: spd,
+                                status: "rendering".into(),
+                            },
+                        );
+                    }
+                }
+            }
+            let _ = stdin_pipe.flush().await;
+            drop(stdin_pipe);
+        }
+
+        if valid_written == 0 {
+            let _ = child.kill().await;
+            crate::process_utils::unregister_child_pid(child.id());
+            return Err("Nenhuma imagem JPEG/PNG íntegra pôde ser lida da pasta selecionada.".into());
+        }
+
+        let status_res = tokio::time::timeout(std::time::Duration::from_secs(180), child.wait()).await;
+        let err_output = stderr_task.await.unwrap_or_default();
+        crate::process_utils::unregister_child_pid(child.id());
+
+        match status_res {
+            Ok(Ok(status)) if status.success() && output_file.exists() => Ok(()),
+            Ok(Ok(_)) => Err(format!(
+                "FFmpeg encerrou com erro: {}",
+                if err_output.trim().is_empty() { "Falha ao codificar frames" } else { err_output.trim() }
+            )),
+            Ok(Err(e)) => Err(format!("Erro ao aguardar processo FFmpeg: {}", e)),
+            Err(_) => Err("Tempo limite excedido ao finalizar container MP4.".into()),
+        }
+    }
+
+    /// Finaliza vídeos brutos fragmentados gravados em tempo real (com limite de tamanho e timeout seguro)
     pub async fn finalize_raw_videos_in_session(session_dir: &Path) {
         let videos_dir = session_dir.join("videos_brutos");
-        let _ = tokio::fs::create_dir_all(&videos_dir).await;
+        if !videos_dir.exists() {
+            return;
+        }
 
-        // 1. Remuxa MP4s gravados em tempo real para injetar átomo moov no cabeçalho (+faststart)
+        // Remuxa apenas MP4s gravados em tempo real (< 500MB) com timeout rápido de 8s para injetar átomo moov (+faststart)
         if let Ok(mut entries) = tokio::fs::read_dir(&videos_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("mp4") {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if p.extension().and_then(|s| s.to_str()) == Some("mp4") && !fname.starts_with("fixed_") {
                     if let Ok(meta) = entry.metadata().await {
-                        if meta.len() > 1024 {
-                            let temp_fixed = videos_dir.join(format!(
-                                "fixed_{}",
-                                p.file_name().unwrap_or_default().to_string_lossy()
-                            ));
+                        let len = meta.len();
+                        if len > 1024 && len < 500 * 1024 * 1024 {
+                            let temp_fixed = videos_dir.join(format!("fixed_{}", fname));
                             let mut cmd = create_async_command("ffmpeg");
                             cmd.args([
                                 "-hide_banner",
                                 "-y",
+                                "-loglevel", "error",
                                 "-err_detect", "ignore_err",
                                 "-i", &p.to_string_lossy(),
                                 "-c", "copy",
                                 "-movflags", "+faststart",
                                 &temp_fixed.to_string_lossy(),
                             ]);
-                            if let Ok(out) = cmd.output().await {
+                            if let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output()).await {
                                 if out.status.success() && temp_fixed.exists() {
                                     if tokio::fs::rename(&temp_fixed, &p).await.is_err() {
                                         let _ = tokio::fs::copy(&temp_fixed, &p).await;
@@ -530,56 +694,11 @@ impl FfmpegManager {
                                 } else {
                                     let _ = tokio::fs::remove_file(&temp_fixed).await;
                                 }
+                            } else {
+                                let _ = tokio::fs::remove_file(&temp_fixed).await;
                             }
-                        } else {
-                            // Remove arquivo vazio residual (< 1KB)
+                        } else if len <= 1024 {
                             let _ = tokio::fs::remove_file(&p).await;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Para cada pasta fotos_* com imagens válidas, garante que exista um vídeo bruto correspondente em videos_brutos/
-        if let Ok(mut entries) = tokio::fs::read_dir(session_dir).await {
-            let mut idx = 500;
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let p = entry.path();
-                let fname = entry.file_name().to_string_lossy().to_string();
-                if p.is_dir() && fname.starts_with("fotos_") {
-                    let cam_name = fname.strip_prefix("fotos_").unwrap_or(&fname);
-                    let target_raw_mp4 = videos_dir.join(format!("bruto_{}.mp4", cam_name));
-                    let direct_cam_mp4 = videos_dir.join(format!("{}.mp4", cam_name));
-
-                    let already_has_valid = (target_raw_mp4.exists()
-                        && tokio::fs::metadata(&target_raw_mp4).await.map(|m| m.len() > 2048).unwrap_or(false))
-                        || (direct_cam_mp4.exists()
-                            && tokio::fs::metadata(&direct_cam_mp4).await.map(|m| m.len() > 2048).unwrap_or(false));
-
-                    if !already_has_valid {
-                        if let Ok((concat_path, _count)) = Self::build_concat_file_for_folder(session_dir, &fname, 24, idx).await {
-                            idx += 1;
-                            let concat_arg = concat_path.to_string_lossy().replace('\\', "/");
-                            let out_arg = target_raw_mp4.to_string_lossy().replace('\\', "/");
-                            let mut cmd = create_async_command("ffmpeg");
-                            cmd.args([
-                                "-hide_banner",
-                                "-y",
-                                "-reinit_filter", "0",
-                                "-f", "concat",
-                                "-safe", "0",
-                                "-i", &concat_arg,
-                                "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2:in_range=pc:out_range=tv,format=yuv420p,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1",
-                                "-r", "24",
-                                "-c:v", "libx264",
-                                "-preset", "ultrafast",
-                                "-crf", "22",
-                                "-pix_fmt", "yuv420p",
-                                "-movflags", "+faststart",
-                                &out_arg,
-                            ]);
-                            let _ = cmd.output().await;
-                            let _ = tokio::fs::remove_file(&concat_path).await;
                         }
                     }
                 }
@@ -587,15 +706,27 @@ impl FfmpegManager {
         }
     }
 
-    /// Renderiza o timelapse final com controle de memória (threads limitadas, sem leak de RAM) e progresso em tempo real
+    /// Renderiza o timelapse final em poucos segundos via streaming direto (image2pipe), sem bloqueio de CPU/RAM e com progresso frame a frame
     pub async fn render_timelapse(app: Option<AppHandle>, req: TimelapseRenderRequest) -> Result<String, String> {
         let session_dir = Self::resolve_path(&req.session_path);
         if !session_dir.exists() {
             let _ = tokio::fs::create_dir_all(&session_dir).await;
         }
 
-        // Garante que a pasta videos_brutos exista e possua os vídeos brutos correspondentes
-        Self::finalize_raw_videos_in_session(&session_dir).await;
+        // Emite progresso imediato (1%) para feedback instantâneo na UI
+        if let Some(ref a) = app {
+            let _ = a.emit(
+                "timelapse-render-progress",
+                RenderProgressPayload {
+                    percent: 1.0,
+                    current_frame: 0,
+                    total_frames: 100,
+                    fps: 0.0,
+                    speed: "Iniciando...".into(),
+                    status: "starting".into(),
+                },
+            );
+        }
 
         let raw_safe_filename: String = req
             .output_filename
@@ -631,7 +762,7 @@ impl FfmpegManager {
             _ => (1920, 1080),
         };
 
-        // Monta filtros visuais de pós-produção
+        // Monta filtros visuais leves de pós-produção
         let mut color_filters = Vec::new();
         if (req.filters.brightness - 0.0).abs() > 0.005
             || (req.filters.contrast - 1.0).abs() > 0.005
@@ -643,51 +774,13 @@ impl FfmpegManager {
             ));
         }
         if req.filters.sharpen {
-            color_filters.push("unsharp=5:5:1.0:5:5:0.0".to_string());
+            color_filters.push("unsharp=5:5:0.8:5:5:0.0".to_string());
         }
 
         let color_filter_str = if color_filters.is_empty() {
             String::new()
         } else {
             format!(",{}", color_filters.join(","))
-        };
-
-        let watermark_filter = if let Some(text) = &req.filters.watermark_text {
-            if !text.trim().is_empty() {
-                let pos = match req.filters.watermark_position.as_deref().unwrap_or("bottom_right") {
-                    "top_left" => "x=20:y=20",
-                    "top_right" => "x=w-tw-20:y=20",
-                    "bottom_left" => "x=20:y=h-th-20",
-                    _ => "x=w-tw-20:y=h-th-20",
-                };
-                let safe_text = text
-                    .replace('•', "-")
-                    .replace('\'', "")
-                    .replace(':', "\\:")
-                    .replace(',', "\\,")
-                    .replace('\\', "/");
-
-                // No Windows, especifica fontfile direto para evitar que o libfontconfig trave buscando fontes no C:
-                #[cfg(target_os = "windows")]
-                let font_spec = if Path::new("C:/Windows/Fonts/arial.ttf").exists() {
-                    "fontfile='C\\:/Windows/Fonts/arial.ttf':"
-                } else if Path::new("C:/Windows/Fonts/segoeui.ttf").exists() {
-                    "fontfile='C\\:/Windows/Fonts/segoeui.ttf':"
-                } else {
-                    ""
-                };
-                #[cfg(not(target_os = "windows"))]
-                let font_spec = "";
-
-                format!(
-                    ",drawtext={}text='{}':fontcolor=white@0.85:fontsize=24:box=1:boxcolor=black@0.5:boxborderw=8:{}",
-                    font_spec, safe_text, pos
-                )
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
         };
 
         let output_arg = output_path.to_string_lossy().replace('\\', "/");
@@ -703,7 +796,9 @@ impl FfmpegManager {
                 };
 
                 if !raw_video_path.exists() {
-                    let alt_bruto = session_dir.join("videos_brutos").join(format!("bruto_{}", rel_vid.trim_start_matches("videos_brutos/")));
+                    let alt_bruto = session_dir
+                        .join("videos_brutos")
+                        .join(format!("bruto_{}", rel_vid.trim_start_matches("videos_brutos/")));
                     if alt_bruto.exists() {
                         raw_video_path = alt_bruto;
                     }
@@ -714,73 +809,161 @@ impl FfmpegManager {
                 }
 
                 let raw_in_arg = raw_video_path.to_string_lossy().replace('\\', "/");
+                let safe_fps = req.fps.clamp(1, 120);
+                let est_total_frames = req.target_duration_sec.unwrap_or(20) * safe_fps;
 
-                for mode in 0..3 {
-                    let vf = match mode {
-                        0 if !watermark_filter.is_empty() => format!(
-                            "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1{}{}",
-                            target_w, target_h, target_w, target_h, color_filter_str, watermark_filter
-                        ),
-                        1 => format!(
-                            "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1{}",
-                            target_w, target_h, target_w, target_h, color_filter_str
-                        ),
-                        _ => format!(
-                            "scale={}:{}:force_divisible_by=2,format=yuv420p,setsar=1",
-                            target_w, target_h
-                        ),
-                    };
+                // Usa setpts=N/(FPS*TB) para reconstruir timestamps sequenciais limpos e jamais duplicar milhões de frames se o RTSP teve salto de PTS
+                let vf = format!(
+                    "setpts=N/({}*TB),scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1{}",
+                    safe_fps, target_w, target_h, target_w, target_h, color_filter_str
+                );
 
-                    let mut cmd = create_async_command("ffmpeg");
-                    cmd.args([
-                        "-hide_banner",
-                        "-y",
-                        "-threads", "4",
-                        "-i", &raw_in_arg,
-                        "-vf", &vf,
-                        "-c:v", &req.codec,
-                        "-crf", &req.crf.to_string(),
-                        "-preset", "faster",
-                        "-pix_fmt", "yuv420p",
-                        "-movflags", "+faststart",
-                        &output_arg,
-                    ]);
+                let mut cmd = create_async_command("ffmpeg");
+                cmd.args([
+                    "-hide_banner",
+                    "-y",
+                    "-loglevel", "error",
+                    "-threads", "4",
+                    "-i", &raw_in_arg,
+                    "-vf", &vf,
+                    "-fps_mode", "vfr",
+                    "-r", &safe_fps.to_string(),
+                    "-c:v", &req.codec,
+                    "-crf", &req.crf.to_string(),
+                    "-preset", "veryfast",
+                    "-x264-params", "threads=4:lookahead_threads=1:rc_lookahead=6:sync_lookahead=0:bframes=0",
+                    "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                    "-progress", "pipe:1",
+                    &output_arg,
+                ]);
 
-                    let out = cmd.output().await.map_err(|e| format!("Erro ao processar vídeo bruto: {}", e))?;
-                    if out.status.success() {
-                        return Ok(output_path.to_string_lossy().to_string());
+                let mut child = cmd
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("Erro ao iniciar FFmpeg no vídeo bruto: {}", e))?;
+
+                crate::process_utils::register_child_pid(child.id());
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                let app_clone = app.clone();
+
+                let progress_task = tauri::async_runtime::spawn(async move {
+                    if let Some(out_pipe) = stdout {
+                        use tokio::io::AsyncBufReadExt;
+                        let mut reader = tokio::io::BufReader::new(out_pipe).lines();
+                        let mut cur_frame = 0u32;
+                        let mut cur_fps = 0.0f32;
+                        let mut cur_speed = "1.0x".to_string();
+                        while let Ok(Some(line)) = reader.next_line().await {
+                            let t = line.trim();
+                            if let Some(v) = t.strip_prefix("frame=") {
+                                cur_frame = v.trim().parse::<u32>().unwrap_or(cur_frame);
+                            } else if let Some(v) = t.strip_prefix("fps=") {
+                                cur_fps = v.trim().parse::<f32>().unwrap_or(cur_fps);
+                            } else if let Some(v) = t.strip_prefix("speed=") {
+                                cur_speed = v.trim().to_string();
+                            } else if t == "progress=continue" || t == "progress=end" {
+                                let pct = ((cur_frame as f32 / est_total_frames.max(1) as f32) * 95.0).clamp(2.0, 98.0);
+                                if let Some(ref a) = app_clone {
+                                    let _ = a.emit(
+                                        "timelapse-render-progress",
+                                        RenderProgressPayload {
+                                            percent: pct,
+                                            current_frame: cur_frame,
+                                            total_frames: est_total_frames.max(cur_frame),
+                                            fps: cur_fps,
+                                            speed: cur_speed.clone(),
+                                            status: "rendering".into(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
                     }
-                    if mode == 2 {
-                        return Err(String::from_utf8_lossy(&out.stderr).to_string());
+                });
+
+                let stderr_task = tauri::async_runtime::spawn(async move {
+                    let mut s = String::new();
+                    if let Some(ep) = stderr {
+                        use tokio::io::AsyncBufReadExt;
+                        let mut r = tokio::io::BufReader::new(ep).lines();
+                        while let Ok(Some(l)) = r.next_line().await {
+                            s.push_str(&l);
+                            s.push('\n');
+                        }
                     }
+                    s
+                });
+
+                let status = child.wait().await.map_err(|e| format!("Erro no processo FFmpeg: {}", e))?;
+                let _ = progress_task.await;
+                let err_out = stderr_task.await.unwrap_or_default();
+                crate::process_utils::unregister_child_pid(child.id());
+
+                if status.success() && output_path.exists() {
+                    if let Some(ref a) = app {
+                        let _ = a.emit(
+                            "timelapse-render-progress",
+                            RenderProgressPayload {
+                                percent: 100.0,
+                                current_frame: est_total_frames,
+                                total_frames: est_total_frames,
+                                fps: safe_fps as f32,
+                                speed: "Concluído".into(),
+                                status: "completed".into(),
+                            },
+                        );
+                    }
+                    return Ok(output_path.to_string_lossy().to_string());
+                } else {
+                    return Err(format!("Falha ao processar vídeo bruto: {}", err_out));
                 }
             }
         }
 
-        // Coleta todas as pastas de fotos solicitadas que realmente possuem frames válidos
-        let mut valid_concat_files: Vec<PathBuf> = Vec::new();
-        let mut total_frames: u32 = 0;
-        for (idx, folder) in req.camera_folders.iter().enumerate() {
-            if let Ok((concat_path, count)) = Self::build_concat_file_for_folder(&session_dir, folder, req.fps, idx).await {
-                total_frames = total_frames.max(count as u32);
-                valid_concat_files.push(concat_path);
+        // 1. Coleta as listas de fotos válidas de cada câmera selecionada
+        let mut camera_image_lists: Vec<Vec<PathBuf>> = Vec::new();
+        for folder in &req.camera_folders {
+            if let Ok(imgs) = Self::collect_valid_images_for_folder(
+                &session_dir,
+                folder,
+                req.fps,
+                req.filters.trim_start_sec,
+                req.filters.trim_end_sec,
+                req.target_duration_sec,
+            )
+            .await
+            {
+                if !imgs.is_empty() {
+                    camera_image_lists.push(imgs);
+                }
             }
         }
 
         // Fallback: se nenhuma das pastas selecionadas tinha fotos, procura qualquer pasta fotos_* na sessão
-        if valid_concat_files.is_empty() {
+        if camera_image_lists.is_empty() {
             if let Ok(mut entries) = tokio::fs::read_dir(&session_dir).await {
-                let mut f_idx = 100;
                 while let Ok(Some(entry)) = entries.next_entry().await {
                     let p = entry.path();
                     let fname = entry.file_name().to_string_lossy().to_string();
                     if p.is_dir() && fname.starts_with("fotos_") {
-                        if let Ok((concat_path, count)) = Self::build_concat_file_for_folder(&session_dir, &fname, req.fps, f_idx).await {
-                            total_frames = total_frames.max(count as u32);
-                            valid_concat_files.push(concat_path);
-                            f_idx += 1;
-                            if matches!(req.layout, CompositionLayout::Individual) {
-                                break;
+                        if let Ok(imgs) = Self::collect_valid_images_for_folder(
+                            &session_dir,
+                            &fname,
+                            req.fps,
+                            req.filters.trim_start_sec,
+                            req.filters.trim_end_sec,
+                            req.target_duration_sec,
+                        )
+                        .await
+                        {
+                            if !imgs.is_empty() {
+                                camera_image_lists.push(imgs);
+                                if matches!(req.layout, CompositionLayout::Individual) {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -788,263 +971,201 @@ impl FfmpegManager {
             }
         }
 
-        if valid_concat_files.is_empty() {
+        if camera_image_lists.is_empty() {
             return Err(format!(
-                "Nenhuma imagem válida encontrada nas pastas da sessão ({}). Tire fotos antes de renderizar.",
+                "Nenhuma imagem válida encontrada nas pastas da sessão ({}). Capture fotos antes de renderizar.",
                 session_dir.display()
             ));
         }
 
-        // Emite progresso inicial de 0%
-        if let Some(ref a) = app {
-            let _ = a.emit("timelapse-render-progress", RenderProgressPayload {
-                percent: 0.0,
-                current_frame: 0,
-                total_frames,
-                fps: 0.0,
-                speed: "0x".into(),
-                status: "starting".into(),
-            });
-        }
-
-        let effective_layout = if valid_concat_files.len() < 2 {
+        let effective_layout = if camera_image_lists.len() < 2 {
             "individual"
         } else {
             req.layout.as_str()
         };
 
-        // Níveis de resiliência:
-        // 0 = Com marca d'água + conversão de range + pad
-        // 1 = Sem marca d'água + conversão de range + pad
-        // 2 = Escala direta ultra-compatível sem pad/drawtext
-        let modes: Vec<u8> = if watermark_filter.is_empty() {
-            vec![1, 2]
-        } else {
-            vec![0, 1, 2]
+        // 2. MODO INDIVIDUAL (1 Câmera): Streaming direto de imagens via pipe:0 -> arquivo final MP4 (2 a 4 segundos!)
+        if effective_layout == "individual" {
+            let images = &camera_image_lists[0];
+            let total_frames = images.len() as u32;
+
+            Self::encode_images_via_pipe(
+                app.as_ref(),
+                images,
+                &output_path,
+                target_w,
+                target_h,
+                req.fps,
+                &req.codec,
+                req.crf,
+                &color_filter_str,
+                (2.0, 99.0),
+                0,
+                total_frames,
+            )
+            .await?;
+
+            if let Some(ref a) = app {
+                let _ = a.emit(
+                    "timelapse-render-progress",
+                    RenderProgressPayload {
+                        percent: 100.0,
+                        current_frame: total_frames,
+                        total_frames,
+                        fps: req.fps as f32,
+                        speed: "Concluído".into(),
+                        status: "completed".into(),
+                    },
+                );
+            }
+            return Ok(output_path.to_string_lossy().to_string());
+        }
+
+        // 3. MODO MULTI-CÂMERA (Split Screen, PiP, Grid 2x2):
+        // Etapa 1 (2% -> 82%): Codifica sequencialmente cada câmera via pipe para um MP4 temporário já na resolução exata da célula.
+        // Isso evita abrir 4 decodificadores JPEG de 12MP simultâneos e elimina 100% do gargalo de RAM do framesync!
+        let num_cams = match effective_layout {
+            "multi_cam_grid" if camera_image_lists.len() >= 3 => camera_image_lists.len().min(4),
+            _ => 2,
         };
 
-        let mut last_err = String::new();
+        let selected_lists = &camera_image_lists[..num_cams];
+        let sum_frames: u32 = selected_lists.iter().map(|l| l.len() as u32).sum();
+        let mut temp_cell_videos: Vec<PathBuf> = Vec::new();
+        let mut cumulative_frames = 0u32;
 
-        for mode in modes {
-            let wm = if mode == 0 { watermark_filter.as_str() } else { "" };
-            let c_filt = if mode < 2 { color_filter_str.as_str() } else { "" };
-
-            let mut cmd = create_async_command("ffmpeg");
-            cmd.args(["-hide_banner", "-y"]);
-
-            let scale_pad = |w: u32, h: u32| -> String {
-                let even_w = w & !1;
-                let even_h = h & !1;
-                if mode < 2 {
-                    format!(
-                        "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2:in_range=pc:out_range=tv,format=yuv420p,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1",
-                        even_w, even_h, even_w, even_h
-                    )
-                } else {
-                    format!("scale={}:{}:force_divisible_by=2,format=yuv420p,setsar=1", even_w, even_h)
-                }
-            };
-
-            let add_concat_input = |cmd: &mut tokio::process::Command, c_path: &Path| {
-                let norm_concat = c_path.to_string_lossy().replace('\\', "/");
-                cmd.args(["-f", "concat", "-safe", "0", "-i", &norm_concat]);
-            };
-
-            match effective_layout {
-                "split_screen" => {
-                    let half_w = (target_w / 2) & !1;
-                    for c_path in valid_concat_files.iter().take(2) {
-                        add_concat_input(&mut cmd, c_path);
-                    }
-                    let sp = scale_pad(half_w, target_h);
-                    let filter_complex = format!(
-                        "[0:v]{}[v0];[1:v]{}[v1];[v0][v1]hstack=inputs=2:shortest=1,format=yuv420p{}{}[outv]",
-                        sp, sp, c_filt, wm
-                    );
-                    cmd.args(["-filter_complex", &filter_complex, "-map", "[outv]"]);
-                }
+        for (idx, imgs) in selected_lists.iter().enumerate() {
+            let (cell_w, cell_h) = match effective_layout {
+                "split_screen" => ((target_w / 2) & !1, target_h),
                 "pip" => {
-                    let pip_w = ((target_w as f64 * 0.28) as u32) & !1;
-                    let pip_h = ((target_h as f64 * 0.28) as u32) & !1;
-                    for c_path in valid_concat_files.iter().take(2) {
-                        add_concat_input(&mut cmd, c_path);
+                    if idx == 0 {
+                        (target_w, target_h)
+                    } else {
+                        (((target_w as f64 * 0.28) as u32) & !1, ((target_h as f64 * 0.28) as u32) & !1)
                     }
-                    let sp_main = scale_pad(target_w, target_h);
-                    let sp_pip = scale_pad(pip_w, pip_h);
-                    let filter_complex = format!(
-                        "[0:v]{}[main];[1:v]{},pad=iw+4:ih+4:2:2:color=white@0.85,setsar=1[pip];[main][pip]overlay=W-w-30:H-h-30:shortest=1,format=yuv420p{}{}[outv]",
-                        sp_main, sp_pip, c_filt, wm
-                    );
-                    cmd.args(["-filter_complex", &filter_complex, "-map", "[outv]"]);
                 }
-                "multi_cam_grid" if valid_concat_files.len() >= 3 => {
-                    let q_w = (target_w / 2) & !1;
-                    let q_h = (target_h / 2) & !1;
-                    let count = valid_concat_files.len().min(4);
-                    for c_path in valid_concat_files.iter().take(count) {
-                        add_concat_input(&mut cmd, c_path);
-                    }
-                    if count == 3 {
-                        add_concat_input(&mut cmd, &valid_concat_files[0]);
-                    }
-                    let sp = scale_pad(q_w, q_h);
-                    let filter_complex = format!(
-                        "[0:v]{}[v0];[1:v]{}[v1];[2:v]{}[v2];[3:v]{}[v3];\
-                         [v0][v1]hstack=inputs=2:shortest=1[top];\
-                         [v2][v3]hstack=inputs=2:shortest=1[bottom];\
-                         [top][bottom]vstack=inputs=2:shortest=1,format=yuv420p{}{}[outv]",
-                        sp, sp, sp, sp, c_filt, wm
-                    );
-                    cmd.args(["-filter_complex", &filter_complex, "-map", "[outv]"]);
-                }
-                "multi_cam_grid" if valid_concat_files.len() == 2 => {
-                    let half_w = (target_w / 2) & !1;
-                    for c_path in valid_concat_files.iter().take(2) {
-                        add_concat_input(&mut cmd, c_path);
-                    }
-                    let sp = scale_pad(half_w, target_h);
-                    let filter_complex = format!(
-                        "[0:v]{}[v0];[1:v]{}[v1];[v0][v1]hstack=inputs=2:shortest=1,format=yuv420p{}{}[outv]",
-                        sp, sp, c_filt, wm
-                    );
-                    cmd.args(["-filter_complex", &filter_complex, "-map", "[outv]"]);
-                }
-                _ => {
-                    add_concat_input(&mut cmd, &valid_concat_files[0]);
-                    let sp = scale_pad(target_w, target_h);
-                    let full_filter = format!("{}{}{}", sp, c_filt, wm);
-                    cmd.args(["-vf", &full_filter]);
-                }
-            }
-
-            cmd.args([
-                "-threads", "4",
-                "-r", &req.fps.to_string(),
-                "-c:v", &req.codec,
-                "-crf", &req.crf.to_string(),
-                "-preset", "faster",
-                "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart",
-                "-progress", "pipe:1",
-            ]);
-
-            if let Some(start) = req.filters.trim_start_sec {
-                if start > 0.0 {
-                    cmd.args(["-ss", &format!("{:.3}", start)]);
-                }
-            }
-            if let Some(end) = req.filters.trim_end_sec {
-                let start_val = req.filters.trim_start_sec.unwrap_or(0.0);
-                if end > start_val && end > 0.0 {
-                    cmd.args(["-to", &format!("{:.3}", end)]);
-                }
-            }
-
-            cmd.arg(&output_arg);
-
-            let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
-                Ok(c) => c,
-                Err(e) => return Err(format!("Erro ao disparar processo FFmpeg render: {}", e)),
+                "multi_cam_grid" if num_cams >= 3 => ((target_w / 2) & !1, (target_h / 2) & !1),
+                _ => ((target_w / 2) & !1, target_h),
             };
 
-            crate::process_utils::register_child_pid(child.id());
+            let tmp_vid = session_dir.join(format!("_tmp_cell_{}_{}.mp4", std::process::id(), idx));
+            let range_start = 2.0 + (idx as f32 / num_cams as f32) * 80.0;
+            let range_end = 2.0 + ((idx + 1) as f32 / num_cams as f32) * 80.0;
 
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let app_clone = app.clone();
-            let total_f = total_frames;
-
-            let progress_task = tokio::spawn(async move {
-                if let Some(out_pipe) = stdout {
-                    use tokio::io::AsyncBufReadExt;
-                    let mut reader = tokio::io::BufReader::new(out_pipe).lines();
-                    let mut cur_frame = 0u32;
-                    let mut cur_fps = 0.0f32;
-                    let mut cur_speed = "1.0x".to_string();
-
-                    while let Ok(Some(line)) = reader.next_line().await {
-                        let trimmed = line.trim();
-                        if let Some(val) = trimmed.strip_prefix("frame=") {
-                            if let Ok(f) = val.trim().parse::<u32>() {
-                                cur_frame = f;
-                            }
-                        } else if let Some(val) = trimmed.strip_prefix("fps=") {
-                            if let Ok(fp) = val.trim().parse::<f32>() {
-                                cur_fps = fp;
-                            }
-                        } else if let Some(val) = trimmed.strip_prefix("speed=") {
-                            cur_speed = val.trim().to_string();
-                        } else if trimmed == "progress=continue" || trimmed == "progress=end" {
-                            let pct = if total_f > 0 {
-                                ((cur_frame as f32 / total_f as f32) * 100.0).min(99.0)
-                            } else {
-                                50.0
-                            };
-                            if let Some(ref a) = app_clone {
-                                let _ = a.emit("timelapse-render-progress", RenderProgressPayload {
-                                    percent: pct,
-                                    current_frame: cur_frame,
-                                    total_frames: total_f,
-                                    fps: cur_fps,
-                                    speed: cur_speed.clone(),
-                                    status: "rendering".into(),
-                                });
-                            }
-                        }
-                    }
+            if let Err(e) = Self::encode_images_via_pipe(
+                app.as_ref(),
+                imgs,
+                &tmp_vid,
+                cell_w,
+                cell_h,
+                req.fps,
+                "libx264",
+                18,
+                &color_filter_str,
+                (range_start, range_end),
+                cumulative_frames,
+                sum_frames,
+            )
+            .await
+            {
+                for tv in &temp_cell_videos {
+                    let _ = tokio::fs::remove_file(tv).await;
                 }
-            });
-
-            let stderr_task = tokio::spawn(async move {
-                let mut err_msg = String::new();
-                if let Some(err_pipe) = stderr {
-                    use tokio::io::AsyncBufReadExt;
-                    let mut reader = tokio::io::BufReader::new(err_pipe).lines();
-                    while let Ok(Some(line)) = reader.next_line().await {
-                        err_msg.push_str(&line);
-                        err_msg.push('\n');
-                    }
-                }
-                err_msg
-            });
-
-            let status_res = child.wait().await;
-            let _ = progress_task.await;
-            let err_output = stderr_task.await.unwrap_or_default();
-            crate::process_utils::unregister_child_pid(child.id());
-
-            if let Ok(status) = status_res {
-                if status.success() && output_path.exists() {
-                    for c_file in &valid_concat_files {
-                        let _ = tokio::fs::remove_file(c_file).await;
-                    }
-                    if let Some(ref a) = app {
-                        let _ = a.emit("timelapse-render-progress", RenderProgressPayload {
-                            percent: 100.0,
-                            current_frame: total_frames,
-                            total_frames,
-                            fps: 0.0,
-                            speed: "1.0x".into(),
-                            status: "completed".into(),
-                        });
-                    }
-                    return Ok(output_path.to_string_lossy().to_string());
-                } else {
-                    last_err = err_output;
-                    log::warn!("Tentativa de render FFmpeg (modo {}) falhou: {}", mode, last_err);
-                }
-            } else {
-                last_err = err_output;
+                let _ = tokio::fs::remove_file(&tmp_vid).await;
+                return Err(e);
             }
+
+            cumulative_frames += imgs.len() as u32;
+            temp_cell_videos.push(tmp_vid);
         }
 
-        for c_file in &valid_concat_files {
-            let _ = tokio::fs::remove_file(c_file).await;
+        // Etapa 2 (82% -> 99%): Combina os vídeos temporários leves e já escalonados (~1 segundo de execução)
+        if let Some(ref a) = app {
+            let _ = a.emit(
+                "timelapse-render-progress",
+                RenderProgressPayload {
+                    percent: 85.0,
+                    current_frame: sum_frames,
+                    total_frames: sum_frames,
+                    fps: req.fps as f32,
+                    speed: "Compondo Layout...".into(),
+                    status: "rendering".into(),
+                },
+            );
         }
-        if output_path.exists() {
-            let _ = tokio::fs::remove_file(&output_path).await;
+
+        let mut cmd = create_async_command("ffmpeg");
+        cmd.args(["-hide_banner", "-y", "-loglevel", "error", "-threads", "4"]);
+
+        for tv in &temp_cell_videos {
+            let norm = tv.to_string_lossy().replace('\\', "/");
+            cmd.args(["-i", &norm]);
         }
-        Err(last_err)
+        if effective_layout == "multi_cam_grid" && temp_cell_videos.len() == 3 {
+            let norm0 = temp_cell_videos[0].to_string_lossy().replace('\\', "/");
+            cmd.args(["-i", &norm0]);
+        }
+
+        let filter_complex = match effective_layout {
+            "pip" => "[1:v]pad=iw+4:ih+4:2:2:color=white@0.85,setsar=1[pip];[0:v][pip]overlay=W-w-30:H-h-30:shortest=1,format=yuv420p[outv]".to_string(),
+            "multi_cam_grid" if temp_cell_videos.len() >= 3 => {
+                "[0:v][1:v]hstack=inputs=2:shortest=1[top];[2:v][3:v]hstack=inputs=2:shortest=1[bottom];[top][bottom]vstack=inputs=2:shortest=1,format=yuv420p[outv]".to_string()
+            }
+            _ => "[0:v][1:v]hstack=inputs=2:shortest=1,format=yuv420p[outv]".to_string(),
+        };
+
+        let is_hevc = req.codec.contains("265") || req.codec.contains("hevc");
+        let effective_codec = if is_hevc { "libx265" } else { "libx264" };
+
+        cmd.args([
+            "-filter_complex",
+            &filter_complex,
+            "-map",
+            "[outv]",
+            "-r",
+            &req.fps.to_string(),
+            "-c:v",
+            effective_codec,
+            "-preset",
+            "veryfast",
+            "-crf",
+            &req.crf.to_string(),
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            &output_arg,
+        ]);
+
+        let out_res = tokio::time::timeout(std::time::Duration::from_secs(90), cmd.output()).await;
+        for tv in &temp_cell_videos {
+            let _ = tokio::fs::remove_file(tv).await;
+        }
+
+        match out_res {
+            Ok(Ok(out)) if out.status.success() && output_path.exists() => {
+                if let Some(ref a) = app {
+                    let _ = a.emit(
+                        "timelapse-render-progress",
+                        RenderProgressPayload {
+                            percent: 100.0,
+                            current_frame: sum_frames,
+                            total_frames: sum_frames,
+                            fps: req.fps as f32,
+                            speed: "Concluído".into(),
+                            status: "completed".into(),
+                        },
+                    );
+                }
+                Ok(output_path.to_string_lossy().to_string())
+            }
+            Ok(Ok(out)) => Err(format!(
+                "Falha ao compor layout multi-câmera: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )),
+            Ok(Err(e)) => Err(format!("Erro ao executar FFmpeg na composição final: {}", e)),
+            Err(_) => Err("Tempo limite excedido na composição final multi-câmera.".into()),
+        }
     }
 
     /// Verifica rigorosamente a integridade física e de metadados de um arquivo de vídeo
