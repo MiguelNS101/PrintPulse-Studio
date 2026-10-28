@@ -76,23 +76,29 @@ pub async fn test_adb_photo_capture(
         serial = AdbManager::try_auto_reconnect(&state).await;
     }
 
+    let counter_before = state.snapshot_counter.load(Ordering::SeqCst);
+
     // 1. Envia sinal de disparo para o celular
     let _ = AdbManager::trigger_shutter(serial.as_deref()).await;
 
     // 2. Aguarda 1.5s para o celular processar e salvar a imagem
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
-    let (target_dir, idx) = match &*state.current_session.read().await {
-        Some(s) if s.is_active => (
-            FfmpegManager::resolve_path(&s.session_path).join("fotos_celular"),
-            state.snapshot_counter.fetch_add(1, Ordering::SeqCst) + 1,
-        ),
-        _ => (
-            state.base_output_dir.read().await.join("fotos_teste_celular"),
-            state.snapshot_counter.fetch_add(1, Ordering::SeqCst) + 1,
-        ),
+    let target_dir = match &*state.current_session.read().await {
+        Some(s) if s.is_active => FfmpegManager::resolve_path(&s.session_path).join("fotos_celular"),
+        _ => {
+            let base_raw = state.base_output_dir.read().await.to_string_lossy().to_string();
+            FfmpegManager::resolve_path(&base_raw).join("fotos_teste_celular")
+        }
     };
     let _ = fs::create_dir_all(&target_dir);
+
+    let counter_after = state.snapshot_counter.load(Ordering::SeqCst);
+    let idx = if counter_after > counter_before {
+        counter_after
+    } else {
+        state.snapshot_counter.fetch_add(1, Ordering::SeqCst) + 1
+    };
 
     let event = AdbManager::pull_latest_photo(&target_dir, remote_path.as_deref(), idx, serial.as_deref()).await?;
 

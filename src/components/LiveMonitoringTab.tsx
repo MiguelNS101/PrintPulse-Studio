@@ -121,6 +121,14 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
           setLatestPhoto(photo);
           setPhotoFlash(true);
           setTimeout(() => setPhotoFlash(false), 500);
+        } else if (photo.localPath) {
+          bridge.getPhotoDataUrl(photo.localPath).then((dataUrl) => {
+            if (dataUrl) {
+              setLatestPhoto({ ...photo, previewUrl: dataUrl });
+              setPhotoFlash(true);
+              setTimeout(() => setPhotoFlash(false), 500);
+            }
+          });
         }
       } else if (photo.cameraId && photo.cameraId !== 'celular_adb' && photo.cameraId !== 'celular') {
         const cId = photo.cameraId;

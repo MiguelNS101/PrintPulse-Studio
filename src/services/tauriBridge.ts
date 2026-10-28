@@ -171,52 +171,61 @@ export class TauriBridge {
   public subscribePhotos(callback: (photo: AdbPhotoEvent) => void) {
     this.photoListeners.push(callback);
 
+    let isCancelled = false;
     let unlistenAdb: (() => void) | null = null;
     let unlistenCamera: (() => void) | null = null;
 
     if (isTauriEnvironment()) {
       listenTauri<AdbPhotoEvent>('adb-new-photo', (payload) => {
-        if (payload) {
-          const normalized: AdbPhotoEvent = {
-            filename: payload.filename,
-            localPath: payload.localPath || (payload as any).local_path || '',
-            timestamp: payload.timestamp || new Date().toLocaleTimeString('pt-BR'),
-            snapshotIndex: payload.snapshotIndex ?? (payload as any).snapshot_index ?? 0,
-            sizeBytes: payload.sizeBytes ?? (payload as any).size_bytes ?? 0,
-            previewUrl: payload.previewUrl || (payload as any).preview_url,
-            cameraId: 'celular_adb',
-            cameraName: 'Celular Android (ADB)',
-          };
-          this.addLog('success', 'adb', `📸 Nova foto recebida do celular: ${normalized.filename}`);
-          callback(normalized);
-        }
+        if (isCancelled || !payload) return;
+        const normalized: AdbPhotoEvent = {
+          filename: payload.filename,
+          localPath: payload.localPath || (payload as any).local_path || '',
+          timestamp: payload.timestamp || new Date().toLocaleTimeString('pt-BR'),
+          snapshotIndex: payload.snapshotIndex ?? (payload as any).snapshot_index ?? 0,
+          sizeBytes: payload.sizeBytes ?? (payload as any).size_bytes ?? 0,
+          previewUrl: payload.previewUrl || (payload as any).preview_url,
+          cameraId: 'celular_adb',
+          cameraName: 'Celular Android (ADB)',
+        };
+        this.addLog('success', 'adb', `📸 Nova foto recebida do celular: ${normalized.filename}`);
+        callback(normalized);
       }).then((unlisten) => {
-        unlistenAdb = unlisten;
+        if (isCancelled) {
+          unlisten();
+        } else {
+          unlistenAdb = unlisten;
+        }
       });
 
       listenTauri<any>('camera-new-photo', (payload) => {
-        if (payload) {
-          const normalized: AdbPhotoEvent = {
-            filename: payload.filename,
-            localPath: payload.localPath || payload.local_path || '',
-            timestamp: payload.timestamp || new Date().toLocaleTimeString('pt-BR'),
-            snapshotIndex: payload.snapshotIndex ?? payload.snapshot_index ?? 0,
-            sizeBytes: payload.sizeBytes ?? payload.size_bytes ?? 0,
-            previewUrl: payload.previewUrl || payload.preview_url,
-            cameraId: payload.cameraId || payload.camera_id || 'external_camera',
-            cameraName: payload.cameraName || payload.camera_name || 'Câmera Externa',
-          };
-          this.addLog('success', 'camera', `📸 Foto sincronizada [${normalized.cameraName}]: ${normalized.filename}`);
-          callback(normalized);
-        }
+        if (isCancelled || !payload) return;
+        const normalized: AdbPhotoEvent = {
+          filename: payload.filename,
+          localPath: payload.localPath || payload.local_path || '',
+          timestamp: payload.timestamp || new Date().toLocaleTimeString('pt-BR'),
+          snapshotIndex: payload.snapshotIndex ?? payload.snapshot_index ?? 0,
+          sizeBytes: payload.sizeBytes ?? payload.size_bytes ?? 0,
+          previewUrl: payload.previewUrl || payload.preview_url,
+          cameraId: payload.cameraId || payload.camera_id || 'external_camera',
+          cameraName: payload.cameraName || payload.camera_name || 'Câmera Externa',
+        };
+        this.addLog('success', 'camera', `📸 Foto sincronizada [${normalized.cameraName}]: ${normalized.filename}`);
+        callback(normalized);
       }).then((unlisten) => {
-        unlistenCamera = unlisten;
+        if (isCancelled) {
+          unlisten();
+        } else {
+          unlistenCamera = unlisten;
+        }
       });
     }
 
     return () => {
+      isCancelled = true;
       this.photoListeners = this.photoListeners.filter((cb) => cb !== callback);
       if (unlistenAdb) unlistenAdb();
+      if (unlistenCamera) unlistenCamera();
     };
   }
 

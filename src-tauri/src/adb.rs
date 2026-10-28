@@ -391,11 +391,14 @@ impl AdbManager {
                             || lower.ends_with(".png")
                             || lower.ends_with(".webp")
                             || lower.ends_with(".dng"))
+                            && !fname.starts_with('.')
+                            && !fname.starts_with('~')
                             && !fname.contains("No such file")
                             && !fname.contains("Permission denied")
                             && !fname.contains("not found")
                             && !fname.ends_with(".tmp")
-                            && !fname.starts_with(".pending")
+                            && !fname.contains(".pending")
+                            && !fname.contains(".trashed")
                         {
                             newest_file = Some((dir.clone(), fname.to_string()));
                             break;
@@ -557,10 +560,9 @@ impl AdbManager {
                         }
 
                         // PROTEÇÃO ANTI-AVALANCHE:
-                        // Em um ciclo de 250ms é fisicamente impossível o celular tirar mais de 2 fotos reais.
-                        // Se aparecerem > 2 fotos "novas" de uma só vez (ex: reconexão, montagem de SD card ou troca de pasta),
+                        // Se aparecerem > 4 fotos "novas" de uma só vez (ex: reconexão, montagem de SD card ou troca de pasta),
                         // catalogamos todas imediatamente na memória como vistas para NUNCA puxar a galeria inteira de uma vez!
-                        if new_unseen.len() > 2 {
+                        if new_unseen.len() > 4 {
                             log::warn!(
                                 "Detectado lote de {} fotos pré-existentes no celular; catalogando na base para evitar disparos em massa.",
                                 new_unseen.len()
@@ -598,13 +600,15 @@ impl AdbManager {
                                 }
                                 _ => {
                                     let idx = state.snapshot_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                                    (state.base_output_dir.read().await.join("fotos_teste_celular"), idx)
+                                    let base_raw = state.base_output_dir.read().await.to_string_lossy().to_string();
+                                    let base_resolved = crate::ffmpeg::FfmpegManager::resolve_path(&base_raw);
+                                    (base_resolved.join("fotos_teste_celular"), idx)
                                 }
                             };
 
                             let _ = tokio::fs::create_dir_all(&target_dir).await;
 
-                            // DISPARO SIMULTÂNEO IMEDIATO (exatamente 1 vez por foto detectada)
+                            // DISPARO SIMULTÂNEO IMEDIATO DAS CÂMERAS (exatamente 1 vez por foto detectada)
                             if let Some(ref session_meta) = session_opt {
                                 if session_meta.is_active {
                                     let s_path = crate::ffmpeg::FfmpegManager::resolve_path(&session_meta.session_path);
@@ -687,81 +691,107 @@ impl AdbManager {
                             let remote_full_path = format!("{}/{}", dir_path.trim_end_matches('/'), filename);
                             let local_filename = format!("celular_frame_{:05}_{}.jpg", current_idx, clean_name);
                             let local_target_path = target_dir.join(&local_filename);
-                            let tmp_path = target_dir.join(format!("{}.tmp", &local_filename));
 
-                            // Aguarda e faz até 6 tentativas (200ms ~ 300ms) caso o app de câmera do celular ainda esteja finalizando a escrita JPEG/HDR
+                            // Faz o download direto para o destino (igual ao pull_latest_photo), aguardando o celular finalizar a escrita
+                            // e aceitando JPEGs modernos que possuem blocos XMP / UltraHDR / MotionPhoto após o marcador EOI.
                             let mut imported_ok = false;
-                            for attempt in 0..6 {
-                                sleep(Duration::from_millis(if attempt == 0 { 180 } else { 280 })).await;
+                            let mut last_size: usize = 0;
+
+                            for attempt in 0..8 {
+                                sleep(Duration::from_millis(if attempt == 0 { 450 } else { 350 })).await;
 
                                 let pull_res = Self::adb_cmd(current_serial.as_deref())
-                                    .args(["pull", &remote_full_path, tmp_path.to_str().unwrap_or("")])
+                                    .args(["pull", &remote_full_path, local_target_path.to_str().unwrap_or("")])
                                     .output()
                                     .await;
 
                                 if let Ok(res) = pull_res {
                                     if res.status.success() {
-                                        if let Ok(file_bytes) = tokio::fs::read(&tmp_path).await {
+                                        if let Ok(file_bytes) = tokio::fs::read(&local_target_path).await {
                                             let len = file_bytes.len();
-                                            let mut is_valid_image = false;
                                             if len > 4096 {
                                                 let lower = filename.to_lowercase();
-                                                if lower.ends_with(".png") {
-                                                    is_valid_image = len >= 8
-                                                        && (&file_bytes[len - 4..] == b"IEND"
-                                                            || &file_bytes[len - 8..len - 4] == b"IEND");
-                                                } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-                                                    let has_soi = file_bytes[0] == 0xFF && file_bytes[1] == 0xD8;
-                                                    let mut has_eoi = false;
-                                                    for i in 1..=8.min(len) {
-                                                        if file_bytes[len - i] == 0xD9 && file_bytes[len - i - 1] == 0xFF {
-                                                            has_eoi = true;
-                                                            break;
-                                                        }
-                                                    }
-                                                    is_valid_image = has_soi && has_eoi;
+                                                let has_valid_header = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                                                    file_bytes[0] == 0xFF && file_bytes[1] == 0xD8
+                                                } else if lower.ends_with(".png") {
+                                                    file_bytes.starts_with(&[0x89, b'P', b'N', b'G'])
                                                 } else {
-                                                    is_valid_image = true;
+                                                    true
+                                                };
+
+                                                // Verifica se o marcador EOI (FF D9) aparece nos últimos 64KB OU se o tamanho estabilizou
+                                                let tail_start = len.saturating_sub(65536);
+                                                let has_eoi_in_tail = file_bytes[tail_start..]
+                                                    .windows(2)
+                                                    .any(|w| w[0] == 0xFF && w[1] == 0xD9);
+                                                let size_stabilized = last_size > 4096 && len == last_size;
+
+                                                if has_valid_header && (has_eoi_in_tail || size_stabilized || attempt >= 1) {
+                                                    let size_bytes = len as u64;
+                                                    let preview_url = {
+                                                        use base64::prelude::*;
+                                                        Some(format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&file_bytes)))
+                                                    };
+
+                                                    let event = AdbPhotoEvent {
+                                                        filename: local_filename.clone(),
+                                                        local_path: local_target_path.to_string_lossy().to_string(),
+                                                        timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                                                        snapshot_index: current_idx,
+                                                        size_bytes,
+                                                        preview_url,
+                                                        remote_filename: Some(filename.clone()),
+                                                    };
+
+                                                    let _ = app_handle.emit("adb-new-photo", &event);
+                                                    log::info!(
+                                                        "Foto do celular importada com sucesso: {} ({} KB) [Snapshot #{}]",
+                                                        filename,
+                                                        size_bytes / 1024,
+                                                        current_idx
+                                                    );
+                                                    imported_ok = true;
+                                                    break;
                                                 }
                                             }
-
-                                            if is_valid_image {
-                                                let size_bytes = len as u64;
-                                                let _ = tokio::fs::rename(&tmp_path, &local_target_path).await;
-
-                                                let preview_url = {
-                                                    use base64::prelude::*;
-                                                    Some(format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&file_bytes)))
-                                                };
-
-                                                let event = AdbPhotoEvent {
-                                                    filename: local_filename.clone(),
-                                                    local_path: local_target_path.to_string_lossy().to_string(),
-                                                    timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
-                                                    snapshot_index: current_idx,
-                                                    size_bytes,
-                                                    preview_url,
-                                                    remote_filename: Some(filename.clone()),
-                                                };
-
-                                                let _ = app_handle.emit("adb-new-photo", &event);
-                                                log::info!(
-                                                    "Foto do celular importada com sucesso: {} ({} KB) [Snapshot #{}]",
-                                                    filename,
-                                                    size_bytes / 1024,
-                                                    current_idx
-                                                );
-                                                imported_ok = true;
-                                                break;
-                                            }
+                                            last_size = len;
                                         }
+                                    } else {
+                                        log::debug!(
+                                            "Tentativa #{} de adb pull para {} aguardando finalização: {}",
+                                            attempt + 1,
+                                            remote_full_path,
+                                            String::from_utf8_lossy(&res.stderr).trim()
+                                        );
                                     }
                                 }
-                                let _ = tokio::fs::remove_file(&tmp_path).await;
                             }
 
+                            // Fallback: caso o app de câmera do celular tenha renomeado um arquivo temporário ao finalizar o HDR,
+                            // busca a foto mais recente da pasta via pull_latest_photo!
                             if !imported_ok {
-                                log::warn!("Não foi possível transferir a foto completa '{}' após múltiplas tentativas.", filename);
+                                log::info!("Executando fallback via pull_latest_photo para garantir transferência da foto do celular...");
+                                if let Ok(fallback_evt) = Self::pull_latest_photo(
+                                    &target_dir,
+                                    Some(&dir_path),
+                                    current_idx,
+                                    current_serial.as_deref(),
+                                )
+                                .await
+                                {
+                                    if let Some(ref rem_name) = fallback_evt.remote_filename {
+                                        let mut seen = state.seen_adb_photos.lock().await;
+                                        seen.insert(rem_name.clone());
+                                    }
+                                    let _ = app_handle.emit("adb-new-photo", &fallback_evt);
+                                    log::info!(
+                                        "Foto do celular importada via fallback: {} [Snapshot #{}]",
+                                        fallback_evt.filename,
+                                        current_idx
+                                    );
+                                } else {
+                                    log::warn!("Não foi possível transferir a foto '{}' após múltiplas tentativas.", filename);
+                                }
                             }
                         }
                     }
@@ -841,11 +871,14 @@ impl AdbManager {
                         for line in stdout.lines() {
                             let f = line.trim();
                             if !f.is_empty()
+                                && !f.starts_with('.')
+                                && !f.starts_with('~')
                                 && !f.contains("No such file")
                                 && !f.contains("Permission denied")
                                 && !f.contains("not found")
                                 && !f.ends_with(".tmp")
-                                && !f.starts_with(".pending")
+                                && !f.contains(".pending")
+                                && !f.contains(".trashed")
                             {
                                 let lower = f.to_lowercase();
                                 if lower.ends_with(".jpg")
