@@ -86,6 +86,28 @@ npm run dev
 npx tauri dev
 ```
 
+### 3. Gerando o Executável Portátil (`.exe`) e Publicando no GitHub Releases (GitHub Actions)
+
+O projeto conta com o workflow automatizado **`.github/workflows/release.yml`**, que compila o aplicativo em uma máquina Windows x64 na nuvem da GitHub e publica automaticamente na aba **Releases**:
+- **`PrintPulse-Studio-Portable-x64.exe`**: Executável único 100% portátil (não requer instalação).
+- **`PrintPulse-Studio-Portable-x64.zip`**: Pacote portátil contendo o `.exe` + o `adb.exe` oficial (`AdbWinApi.dll` e `AdbWinUsbApi.dll`) já incluído na mesma pasta para reconhecimento imediato do celular Android.
+- **`PrintPulse-Studio-Setup-x64.exe`** / **`.msi`**: Instaladores opcionais do Windows.
+
+Você pode disparar a geração do `.exe` e a publicação da Release de **duas maneiras**:
+
+#### Opção A — Com 1 clique pelo navegador (Manual / `workflow_dispatch`):
+1. No seu repositório do GitHub, clique na aba **Actions**.
+2. No menu lateral esquerdo, selecione **Build Portable EXE & GitHub Release**.
+3. Clique no botão **Run workflow**, informe a tag desejada (ex.: `v0.1.0`) e confirme em **Run workflow**.
+4. Ao finalizar, o executável estará disponível tanto na página **Releases** do seu repositório quanto nos **Artifacts** da execução!
+
+#### Opção B — Automaticamente via Tag Git:
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+Assim que a tag `v*` for enviada ao GitHub, a Action iniciará a compilação e criará a Release automaticamente.
+
 ---
 
 ## 🔌 Guia de Integração de Impressoras 3D
@@ -93,3 +115,4 @@ npx tauri dev
 - **Bambu Lab (A1 / P1 / X1):** Ative o **Modo LAN** na tela da impressora. Utilize a porta `8883` com protocolo TLS MQTT. O usuário é `bblp` e a senha é o código de acesso de 8 dígitos.
 - **Creality Sonic Pad & K1 (Klipper):** Conecte via porta `7125` utilizando os endpoints REST `/printer/objects/query` e `/printer/print/pause`.
 - **Prusa MK4 / MINI+ (PrusaLink):** Conecte via porta `80`/`443` com o header `X-Api-Key` obtido no menu de configurações da impressora.
+
