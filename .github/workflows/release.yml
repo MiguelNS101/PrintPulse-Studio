@@ -41,7 +41,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: "npm"
 
       - name: 🦀 Configurar Compilador Rust (Stable MSVC x64)
         uses: dtolnay/rust-toolchain@stable
@@ -62,11 +61,11 @@ jobs:
       - name: 🏗️ Compilar Frontend React + Vite (dist)
         run: npm run build
 
-      - name: 🚀 Compilar Executável Nativo Tauri (.exe Portátil + Instaladores)
+      - name: 🚀 Compilar Executável Nativo Tauri (.exe Portátil)
         shell: pwsh
         run: |
-          Write-Host "Iniciando compilação do PrintPulse Studio (Tauri v2 Release)..." -ForegroundColor Cyan
-          npx tauri build
+          Write-Host "Compilando binário portátil do PrintPulse Studio (Tauri v2 Release)..." -ForegroundColor Cyan
+          npx tauri build --no-bundle
 
           $exePath = "src-tauri\target\release\printpulse-studio.exe"
           if (-not (Test-Path $exePath)) {
@@ -81,7 +80,8 @@ jobs:
             exit 1
           }
 
-          Write-Host "Executável compilado com sucesso: $exePath" -ForegroundColor Green
+          Write-Host "Executável portátil compilado com sucesso: $exePath" -ForegroundColor Green
+          $global:LASTEXITCODE = 0
 
       - name: 📦 Montar Pacote Portable (.exe Standalone + Kit Portable ZIP com ADB)
         shell: pwsh
@@ -132,48 +132,37 @@ jobs:
           }
 
           # 3. Cria o guia rápido LEIAME-PORTABLE.txt dentro do pacote portátil
-          $readmeContent = @"
-          ==============================================================================
-                    PRINTPULSE STUDIO ($versionTag) - EDIÇÃO PORTÁTIL (WINDOWS x64)
-          ==============================================================================
-
-          COMO USAR:
-          1. Basta executar "PrintPulse-Studio-Portable.exe" (não requer instalação).
-          2. Este pacote portátil já inclui o "adb.exe" oficial (Android Debug Bridge)
-             na mesma pasta, permitindo conectar celulares Android via USB ou Wi-Fi
-             imediatamente sem precisar instalar o Android Studio/SDK no computador.
-
-          DICAS DE CONEXÃO ADB (CELULAR ANDROID):
-          - No celular, ative as "Opções do Desenvolvedor" e a "Depuração USB".
-          - Ao conectar o cabo USB pela primeira vez, marque "Sempre permitir deste
-            computador" na tela do celular e toque em Permitir.
-          - Recomendado utilizar o app gratuito "Open Camera" no celular para
-            capturas com foco travado e sem desligamento de tela.
-
-          GRAVAÇÃO CONTÍNUA E RENDERIZAÇÃO DE TIMELAPSE (FFMPEG):
-          - Caso deseje gravar streams RTSP/USB ou renderizar vídeos MP4 de Timelapse,
-            certifique-se de ter o FFmpeg instalado no Windows (ou coloque ffmpeg.exe
-            e ffprobe.exe nesta mesma pasta).
-          ==============================================================================
-          "@
-          Set-Content -Path (Join-Path $portableBundleDir "LEIAME-PORTABLE.txt") -Value $readmeContent -Encoding UTF8
+          $readmeLines = @(
+            "==============================================================================",
+            "          PRINTPULSE STUDIO ($versionTag) - EDIÇÃO PORTÁTIL (WINDOWS x64)",
+            "==============================================================================",
+            "",
+            "COMO USAR:",
+            "1. Basta executar 'PrintPulse-Studio-Portable.exe' (não requer instalação).",
+            "2. Este pacote portátil já inclui o 'adb.exe' oficial (Android Debug Bridge)",
+            "   na mesma pasta, permitindo conectar celulares Android via USB ou Wi-Fi",
+            "   imediatamente sem precisar instalar o Android Studio/SDK no computador.",
+            "",
+            "DICAS DE CONEXÃO ADB (CELULAR ANDROID):",
+            "- No celular, ative as 'Opções do Desenvolvedor' e a 'Depuração USB'.",
+            "- Ao conectar o cabo USB pela primeira vez, marque 'Sempre permitir deste",
+            "  computador' na tela do celular e toque em Permitir.",
+            "- Recomendado utilizar o app gratuito 'Open Camera' no celular para",
+            "  capturas com foco travado e sem desligamento de tela.",
+            "",
+            "GRAVAÇÃO CONTÍNUA E RENDERIZAÇÃO DE TIMELAPSE (FFMPEG):",
+            "- Caso deseje gravar streams RTSP/USB ou renderizar vídeos MP4 de Timelapse,",
+            "  certifique-se de ter o FFmpeg instalado no Windows (ou coloque ffmpeg.exe",
+            "  e ffprobe.exe nesta mesma pasta).",
+            "=============================================================================="
+          )
+          Set-Content -Path (Join-Path $portableBundleDir "LEIAME-PORTABLE.txt") -Value ($readmeLines -join "`r`n") -Encoding UTF8
 
           # 4. Compacta a pasta portátil completa em ZIP
           $portableZipPath = Join-Path $distDir "PrintPulse-Studio-Portable-x64.zip"
           Compress-Archive -Path "$portableBundleDir\*" -DestinationPath $portableZipPath -Force
 
-          # 5. Copia também os instaladores NSIS (-setup.exe) e MSI (.msi) se tiverem sido gerados pelo Tauri
-          $nsisFiles = Get-ChildItem -Path "src-tauri\target\release\bundle\nsis\*.exe" -ErrorAction SilentlyContinue
-          foreach ($f in $nsisFiles) {
-            Copy-Item -Path $f.FullName -Destination (Join-Path $distDir "PrintPulse-Studio-Setup-x64.exe") -Force
-          }
-
-          $msiFiles = Get-ChildItem -Path "src-tauri\target\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue
-          foreach ($f in $msiFiles) {
-            Copy-Item -Path $f.FullName -Destination (Join-Path $distDir "PrintPulse-Studio-Installer-x64.msi") -Force
-          }
-
-          # 6. Gera arquivo SHA256SUMS.txt para verificação de integridade dos downloads
+          # 5. Gera arquivo SHA256SUMS.txt para verificação de integridade dos downloads
           $hashLines = @()
           Get-ChildItem -Path $distDir -File | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
@@ -221,12 +210,7 @@ jobs:
           draft: false
           prerelease: ${{ github.event.inputs.prerelease == 'true' }}
           generate_release_notes: true
-          files: |
-            dist-release/PrintPulse-Studio-Portable-x64.exe
-            dist-release/PrintPulse-Studio-Portable-x64.zip
-            dist-release/PrintPulse-Studio-Setup-x64.exe
-            dist-release/PrintPulse-Studio-Installer-x64.msi
-            dist-release/SHA256SUMS.txt
+          files: dist-release/*
           body: |
             ## 📦 Downloads Disponíveis (Windows 64-bits)
 
@@ -234,7 +218,6 @@ jobs:
             | :--- | :--- |
             | **`PrintPulse-Studio-Portable-x64.exe`** | **Executável 100% Portátil (Arquivo Único)**: Basta baixar e abrir diretamente, sem necessidade de instalação. |
             | **`PrintPulse-Studio-Portable-x64.zip`** | **Pacote Portátil Completo (.EXE + ADB embutido)**: Contém o executável portátil junto com o `adb.exe` oficial pré-configurado na mesma pasta para uso imediato com celular Android. |
-            | **`PrintPulse-Studio-Setup-x64.exe`** | Instalador padrão do Windows (NSIS) com criação automática de atalhos. |
             | **`SHA256SUMS.txt`** | Hashes SHA-256 para validação de integridade dos binários. |
 
             ---
