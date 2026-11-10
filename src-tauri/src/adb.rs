@@ -956,6 +956,7 @@ impl AdbManager {
                                     let app_h = app_handle.clone();
                                     let state_c = state.clone();
                                     let ts_str = chrono::Local::now().format("%Y%m%d_%H%M%S%.3f").to_string();
+                                    let current_serial_for_spawn = current_serial.clone();
                                     tauri::async_runtime::spawn(async move {
                                         let cameras_list: Vec<_> = {
                                             let c_map = state_c.cameras.read().await;
@@ -1030,7 +1031,7 @@ impl AdbManager {
                                             if extra_dev.enabled && extra_dev.sync_shutter_on_trigger {
                                                 let s_path_extra = s_path.clone();
                                                 let app_extra = app_h.clone();
-                                                let primary_serial_clone = current_serial.clone();
+                                                let primary_serial_clone = current_serial_for_spawn.clone();
                                                 tauri::async_runtime::spawn(async move {
                                                     let target_serial = extra_dev
                                                         .serial

@@ -194,18 +194,19 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "Compilando binário portátil único do PrintPulse Studio ${{ steps.semver.outputs.tag_name }}..." -ForegroundColor Cyan
-          npx tauri build --no-bundle
+          Push-Location "src-tauri"
+          cargo build --release
+          $cargoExit = $LASTEXITCODE
+          Pop-Location
 
           $exePath = "src-tauri\target\release\printpulse-studio.exe"
           if (-not (Test-Path $exePath)) {
-            Write-Host "Executando fallback via cargo build --release para garantir o binário portátil..." -ForegroundColor Yellow
-            Push-Location "src-tauri"
-            cargo build --release
-            Pop-Location
+            Write-Host "Tentando via Tauri CLI..." -ForegroundColor Yellow
+            npx tauri build --no-bundle
           }
 
           if (-not (Test-Path $exePath)) {
-            Write-Error "ERRO CRÍTICO: O executável portátil '$exePath' não foi gerado!"
+            Write-Error "ERRO CRÍTICO: O executável portátil '$exePath' não foi gerado! (Exit code: $cargoExit)"
             exit 1
           }
 
