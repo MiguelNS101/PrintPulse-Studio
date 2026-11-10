@@ -20,6 +20,20 @@ export interface CameraConfig {
   isStreaming?: boolean;
 }
 
+export interface AdbDeviceTarget {
+  id: string; // ex: 'celular_2', 'celular_3'
+  name: string; // ex: 'Celular 2 (Ângulo Lateral)'
+  enabled: boolean;
+  connectionMode: 'usb' | 'wifi';
+  wifiAddress: string;
+  remotePath: string;
+  serial?: string;
+  isConnected: boolean;
+  deviceModel?: string;
+  batteryLevel?: number;
+  syncShutterOnTrigger?: boolean; // Dispara obturador junto com o celular principal / camada
+}
+
 export interface AdbConfig {
   enabled: boolean;
   connectionMode: 'usb' | 'wifi';
@@ -30,6 +44,7 @@ export interface AdbConfig {
   deviceModel?: string;
   serial?: string;
   batteryLevel?: number;
+  devices?: AdbDeviceTarget[];
 }
 
 export interface SessionMetadata {
@@ -75,6 +90,51 @@ export interface PrinterTelemetry {
 
 export type CompositionLayout = 'individual' | 'split_screen' | 'multi_cam_grid' | 'pip';
 
+export interface LayerZoomConfig {
+  enabled: boolean;
+  mode: 'hybrid_auto' | 'manual_framing'; // C (Auto-Detecção Contorno) + B (Altura Camada mm) + A (Enquadramento)
+  layerHeightMm: number; // Padrão: 0.20mm
+  zoomFactor: number; // 1.1x a 3.5x (padrão 1.8x)
+  centerXPercent: number; // 15% a 85% (padrão 50%)
+  startYPercent: number; // Base da mesa (padrão 78%)
+  endYPercent: number; // Topo da peça na última camada (padrão 28%)
+  smoothingAlpha: number; // Suavização EMA anti-tremida (padrão 0.15)
+}
+
+export interface ColorMatchConfig {
+  enabled: boolean;
+  referenceCameraId: string; // Padrão: 'celular_adb' (Celular Principal)
+  strength: number; // 0 a 100% (padrão 85%)
+  // C: Região de Interesse (ROI da Mesa/Peça) para ignorar fundos diferentes
+  roiXPercent: number; // Padrão: 25%
+  roiYPercent: number; // Padrão: 25%
+  roiWidthPercent: number; // Padrão: 50%
+  roiHeightPercent: number; // Padrão: 55%
+  // B: Curvas RGB calculadas por Histogram Matching (CDF) dentro da ROI
+  computedCurvesFilter?: string;
+}
+
+export interface ColorMatchAnalysisResult {
+  referenceCamera: string;
+  targetCamera: string;
+  curvesFilter: string;
+  rShiftPct: number;
+  gShiftPct: number;
+  bShiftPct: number;
+  lumaDiffPct: number;
+  summary: string;
+}
+
+export interface LayerContourResult {
+  centerXPercent: number;
+  startYPercent: number;
+  endYPercent: number;
+  estimatedHeightMm: number;
+  totalLayers: number;
+  confidencePct: number;
+  summary: string;
+}
+
 export interface VideoEditFilters {
   brightness: number; // -1.0 a 1.0 (0.0 padrão)
   contrast: number;   // 0.0 a 3.0 (1.0 padrão)
@@ -86,6 +146,8 @@ export interface VideoEditFilters {
   includeTelemetryInWatermark: boolean;
   trimStartSec?: number;
   trimEndSec?: number;
+  layerZoom?: LayerZoomConfig;
+  colorMatch?: ColorMatchConfig;
 }
 
 export interface ExportSettings {
@@ -93,7 +155,7 @@ export interface ExportSettings {
   fps: 24 | 30 | 60;
   durationMode: 'fixed_fps' | 'target_duration';
   targetDurationSeconds: number;
-  resolution: '1080p' | '2k' | '4k' | 'original';
+  resolution: '360p' | '480p' | '720p' | '1080p' | '2k' | '4k' | 'original';
   codec: 'libx264' | 'libx265';
   crf: number; // 18 - 28
   outputFormat: 'mp4' | 'mkv';

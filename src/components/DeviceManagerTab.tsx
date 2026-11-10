@@ -33,6 +33,7 @@ import {
 import {
   CameraConfig,
   AdbConfig,
+  AdbDeviceTarget,
   PrinterConfig,
   CloudConfig,
   PrinterBrand,
@@ -92,6 +93,9 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
   const [testingPhoto, setTestingPhoto] = useState(false);
   const [testPhotoResult, setTestPhotoResult] = useState<string | null>(null);
   const [adbStatusMsg, setAdbStatusMsg] = useState<string | null>(null);
+  const [scanningAllPhones, setScanningAllPhones] = useState(false);
+  const [testingExtraPhoneId, setTestingExtraPhoneId] = useState<string | null>(null);
+  const [testingExtraPhotoId, setTestingExtraPhotoId] = useState<string | null>(null);
   const [activeWebcamPreview, setActiveWebcamPreview] = useState<boolean>(false);
   const [videoElementRef, setVideoElementRef] = useState<HTMLVideoElement | null>(null);
 
@@ -390,6 +394,162 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
       alert(`Falha no teste de captura de foto: ${err.message || err}`);
     } finally {
       setTestingPhoto(false);
+    }
+  };
+
+  // Escanear TODOS os celulares Android via USB + Rede Wi-Fi (Multi-Celulares)
+  const handleScanAllAdbPhones = async () => {
+    setScanningAllPhones(true);
+    setAdbStatusMsg('Varrendo portas USB e sub-rede Wi-Fi em busca de todos os celulares Android...');
+    try {
+      const foundList = await bridge.discoverAllAdbDevices();
+      if (!foundList || foundList.length === 0) {
+        setAdbStatusMsg('Nenhum celular Android encontrado no USB ou Wi-Fi.');
+        return;
+      }
+
+      const primary = foundList[0];
+      const isPrimaryWifi = primary.serial.includes(':');
+      const existingExtras = adbConfig.devices || [];
+      const updatedExtras: AdbDeviceTarget[] = [...existingExtras];
+
+      // Para cada celular adicional além do principal (ou diferentes do serial principal)
+      foundList.slice(1).forEach((dev, idx) => {
+        const isWifi = dev.serial.includes(':');
+        const existingIdx = updatedExtras.findIndex(
+          (d) => d.serial === dev.serial || (isWifi && d.wifiAddress === dev.serial)
+        );
+        if (existingIdx >= 0) {
+          updatedExtras[existingIdx] = {
+            ...updatedExtras[existingIdx],
+            isConnected: true,
+            deviceModel: dev.model,
+            serial: dev.serial,
+            batteryLevel: dev.batteryLevel,
+            connectionMode: isWifi ? 'wifi' : 'usb',
+            wifiAddress: isWifi ? dev.serial : updatedExtras[existingIdx].wifiAddress,
+          };
+        } else {
+          const nextNum = updatedExtras.length + 2;
+          updatedExtras.push({
+            id: `celular_${nextNum}_${Date.now().toString().slice(-3)}`,
+            name: `Celular ${nextNum} (${dev.model})`,
+            enabled: true,
+            connectionMode: isWifi ? 'wifi' : 'usb',
+            wifiAddress: isWifi ? dev.serial : '',
+            remotePath: '/sdcard/DCIM/Camera',
+            isConnected: true,
+            deviceModel: dev.model,
+            serial: dev.serial,
+            batteryLevel: dev.batteryLevel,
+          });
+        }
+      });
+
+      const nextConfig: AdbConfig = {
+        ...adbConfig,
+        isConnected: true,
+        deviceModel: primary.model,
+        serial: primary.serial,
+        batteryLevel: primary.batteryLevel,
+        connectionMode: isPrimaryWifi ? 'wifi' : 'usb',
+        wifiAddress: isPrimaryWifi ? primary.serial : adbConfig.wifiAddress,
+        devices: updatedExtras,
+      };
+      setAdbConfig(nextConfig);
+      ConfigStorage.saveAdbConfig(nextConfig);
+      await bridge.saveAppConfig(cameras, nextConfig, baseOutputDir, notificationConfig, printerConfig);
+      setAdbStatusMsg(
+        `${foundList.length} celular(es) encontrado(s)! Principal: ${primary.model}${
+          updatedExtras.length > 0 ? ` + ${updatedExtras.length} extra(s)` : ''
+        }`
+      );
+    } catch (err: any) {
+      setAdbStatusMsg(err.message || 'Erro ao buscar múltiplos celulares via ADB.');
+    } finally {
+      setScanningAllPhones(false);
+    }
+  };
+
+  // Adicionar manualmente um celular extra via ADB
+  const handleAddExtraAdbPhone = () => {
+    const current = adbConfig.devices || [];
+    const nextNum = current.length + 2;
+    const newPhone: AdbDeviceTarget = {
+      id: `celular_${nextNum}`,
+      name: `Celular ${nextNum} (Ângulo Extra)`,
+      enabled: true,
+      connectionMode: 'wifi',
+      wifiAddress: '',
+      remotePath: '/sdcard/DCIM/Camera',
+      isConnected: false,
+    };
+    const nextConfig: AdbConfig = {
+      ...adbConfig,
+      devices: [...current, newPhone],
+    };
+    setAdbConfig(nextConfig);
+    ConfigStorage.saveAdbConfig(nextConfig);
+  };
+
+  // Atualizar dados de um celular extra
+  const handleUpdateExtraAdbPhone = (id: string, patch: Partial<AdbDeviceTarget>) => {
+    const current = adbConfig.devices || [];
+    const nextDevices = current.map((d) => (d.id === id ? { ...d, ...patch } : d));
+    const nextConfig: AdbConfig = { ...adbConfig, devices: nextDevices };
+    setAdbConfig(nextConfig);
+    ConfigStorage.saveAdbConfig(nextConfig);
+  };
+
+  // Remover um celular extra
+  const handleRemoveExtraAdbPhone = (id: string) => {
+    const current = adbConfig.devices || [];
+    const nextConfig: AdbConfig = {
+      ...adbConfig,
+      devices: current.filter((d) => d.id !== id),
+    };
+    setAdbConfig(nextConfig);
+    ConfigStorage.saveAdbConfig(nextConfig);
+  };
+
+  // Testar conexão de um celular extra específico
+  const handleTestExtraAdbPhone = async (dev: AdbDeviceTarget) => {
+    setTestingExtraPhoneId(dev.id);
+    try {
+      const target = dev.connectionMode === 'wifi' ? dev.wifiAddress : dev.serial;
+      const res = await bridge.testAdbConnection(target || undefined);
+      const isWifi = res.serial.includes(':');
+      handleUpdateExtraAdbPhone(dev.id, {
+        isConnected: true,
+        deviceModel: res.model,
+        serial: res.serial,
+        batteryLevel: res.batteryLevel,
+        wifiAddress: isWifi ? res.serial : dev.wifiAddress,
+      });
+    } catch (err: any) {
+      handleUpdateExtraAdbPhone(dev.id, { isConnected: false });
+      alert(`Falha ao conectar em ${dev.name}: ${err.message || err}`);
+    } finally {
+      setTestingExtraPhoneId(null);
+    }
+  };
+
+  // Testar foto de um celular extra específico
+  const handleTestExtraPhonePhoto = async (dev: AdbDeviceTarget) => {
+    setTestingExtraPhotoId(dev.id);
+    try {
+      const targetSerial = dev.connectionMode === 'wifi' ? dev.wifiAddress || dev.serial : dev.serial;
+      const photo = await bridge.testAdbPhotoCapture(dev.remotePath, targetSerial, dev.id, dev.name);
+      if (photo.previewUrl) {
+        setTestPhotoResult(photo.previewUrl);
+      }
+      alert(
+        `Foto capturada de ${dev.name}!\nArquivo: ${photo.filename}\nTamanho: ${Math.round(photo.sizeBytes / 1024)} KB`
+      );
+    } catch (err: any) {
+      alert(`Falha ao tirar foto em ${dev.name}: ${err.message || err}`);
+    } finally {
+      setTestingExtraPhotoId(null);
     }
   };
 
@@ -1081,6 +1241,170 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
                   <Check className="w-3 h-3" /> Configuração Salva
                 </span>
               </div>
+            </div>
+
+            {/* MÚLTIPLOS CELULARES POR ADB (CÂMERAS ANDROID EXTRAS) */}
+            <div className="bg-slate-950/90 border border-emerald-900/40 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-bold text-emerald-300 flex items-center gap-2">
+                    <Smartphone className="w-4 h-4 text-emerald-400" />
+                    📱 Múltiplos Celulares por ADB (Multi-Ângulo Android)
+                  </h4>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Conecte 2 ou mais celulares via USB ou Wi-Fi. Quando o celular principal tirar foto da camada, todos os celulares extras disparam e transferem juntos!
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleScanAllAdbPhones}
+                    disabled={scanningAllPhones}
+                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-slate-950 font-bold text-xs rounded-xl flex items-center gap-1.5 transition-all"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${scanningAllPhones ? 'animate-spin' : ''}`} />
+                    <span>{scanningAllPhones ? 'Buscando...' : 'Detectar Todos'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAddExtraAdbPhone}
+                    className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-700/60 font-semibold text-xs rounded-xl flex items-center gap-1 transition-all"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>+ Celular Extra</span>
+                  </button>
+                </div>
+              </div>
+
+              {(!adbConfig.devices || adbConfig.devices.length === 0) ? (
+                <div className="text-[11px] text-slate-500 bg-slate-900/60 border border-slate-800/80 rounded-xl p-3 text-center">
+                  Apenas o celular principal configurado acima. Clique em <strong>Detectar Todos</strong> ou <strong>+ Celular Extra</strong> para usar 2 ou mais celulares simultaneamente.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {adbConfig.devices.map((dev, idx) => (
+                    <div
+                      key={dev.id}
+                      className={`p-3 rounded-xl border transition-all space-y-2.5 ${
+                        dev.enabled
+                          ? 'bg-slate-900/90 border-emerald-800/50'
+                          : 'bg-slate-900/40 border-slate-800 opacity-60'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={dev.enabled}
+                            onChange={(e) => handleUpdateExtraAdbPhone(dev.id, { enabled: e.target.checked })}
+                            className="rounded border-slate-700 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
+                          />
+                          <input
+                            type="text"
+                            value={dev.name}
+                            onChange={(e) => handleUpdateExtraAdbPhone(dev.id, { name: e.target.value })}
+                            placeholder={`Celular ${idx + 2}`}
+                            className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1 text-xs font-bold text-white focus:border-emerald-500 focus:outline-none"
+                          />
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-950 text-slate-400 border border-slate-800">
+                            Pasta: fotos_{dev.id}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {dev.batteryLevel !== undefined && (
+                            <span className="text-[10px] font-mono text-emerald-400 font-bold">
+                              🔋 {dev.batteryLevel}%
+                            </span>
+                          )}
+                          <span
+                            className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                              dev.isConnected
+                                ? 'bg-emerald-950/80 border-emerald-600 text-emerald-300'
+                                : 'bg-slate-950 border-slate-800 text-slate-400'
+                            }`}
+                          >
+                            {dev.isConnected ? `Online (${dev.deviceModel || dev.serial || 'ADB'})` : 'Não testado'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveExtraAdbPhone(dev.id)}
+                            className="p-1 text-slate-500 hover:text-rose-400 transition-colors"
+                            title="Remover celular extra"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-1">Modo / Conexão</label>
+                          <select
+                            value={dev.connectionMode}
+                            onChange={(e) =>
+                              handleUpdateExtraAdbPhone(dev.id, {
+                                connectionMode: e.target.value as 'usb' | 'wifi',
+                              })
+                            }
+                            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-white focus:border-emerald-500 focus:outline-none"
+                          >
+                            <option value="wifi">Wi-Fi (IP:5555)</option>
+                            <option value="usb">Cabo USB (Serial)</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-1">
+                            {dev.connectionMode === 'wifi' ? 'IP:Porta Wi-Fi' : 'Serial USB (ou Auto)'}
+                          </label>
+                          <input
+                            type="text"
+                            value={dev.connectionMode === 'wifi' ? dev.wifiAddress : dev.serial || ''}
+                            onChange={(e) =>
+                              dev.connectionMode === 'wifi'
+                                ? handleUpdateExtraAdbPhone(dev.id, { wifiAddress: e.target.value })
+                                : handleUpdateExtraAdbPhone(dev.id, { serial: e.target.value })
+                            }
+                            placeholder={dev.connectionMode === 'wifi' ? 'Ex: 192.168.1.112:5555' : 'Serial USB'}
+                            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-emerald-300 font-mono focus:border-emerald-500 focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-1">Pasta DCIM no Celular</label>
+                          <input
+                            type="text"
+                            value={dev.remotePath}
+                            onChange={(e) => handleUpdateExtraAdbPhone(dev.id, { remotePath: e.target.value })}
+                            placeholder="/sdcard/DCIM/Camera"
+                            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 font-mono focus:border-emerald-500 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => handleTestExtraAdbPhone(dev)}
+                          disabled={testingExtraPhoneId === dev.id}
+                          className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold rounded-lg border border-slate-700 transition-colors"
+                        >
+                          {testingExtraPhoneId === dev.id ? 'Conectando...' : '🔌 Testar Conexão'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleTestExtraPhonePhoto(dev)}
+                          disabled={testingExtraPhotoId === dev.id}
+                          className="px-2.5 py-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 text-[11px] font-semibold rounded-lg border border-emerald-700/60 transition-colors"
+                        >
+                          {testingExtraPhotoId === dev.id ? 'Disparando...' : '📸 Testar Foto'}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>

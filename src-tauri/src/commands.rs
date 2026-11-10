@@ -53,6 +53,23 @@ pub async fn auto_discover_adb(
     Ok(dev)
 }
 
+/// Descobre todos os celulares Android conectados via USB ou disponíveis na rede Wi-Fi (porta 5555) simultaneamente
+#[tauri::command]
+pub async fn discover_all_adb_devices(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<AdbDeviceInfo>, String> {
+    let devs = AdbManager::discover_all_devices(&state).await?;
+
+    let procs = state.processes.lock().await;
+    if !procs.adb_task_running.load(Ordering::SeqCst) && !devs.is_empty() {
+        procs.adb_task_running.store(true, Ordering::SeqCst);
+        AdbManager::start_polling_worker(app.clone(), (*state).clone());
+    }
+
+    Ok(devs)
+}
+
 /// Testa conexão com celular Android via ADB (Cabo ou Wi-Fi)
 #[tauri::command]
 pub async fn test_adb_connection(
@@ -89,28 +106,42 @@ pub async fn trigger_adb_shutter(state: State<'_, Arc<AppState>>) -> Result<Stri
     AdbManager::trigger_shutter(serial.as_deref()).await
 }
 
-/// Testa captura de foto e download imediato do celular via ADB
+/// Testa captura de foto e download imediato do celular via ADB (suporta serial específico para múltiplos celulares)
 #[tauri::command]
 pub async fn test_adb_photo_capture(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     remote_path: Option<String>,
+    serial_override: Option<String>,
+    camera_id: Option<String>,
+    camera_name: Option<String>,
 ) -> Result<AdbPhotoEvent, String> {
-    let mut serial = state.adb_active_serial.read().await.clone();
+    let mut serial = serial_override
+        .filter(|s| !s.trim().is_empty())
+        .or(state.adb_active_serial.read().await.clone());
     if serial.is_none() {
         serial = AdbManager::try_auto_reconnect(&state).await;
     }
 
     let counter_before = state.snapshot_counter.load(Ordering::SeqCst);
 
-    // 1. Envia sinal de disparo para o celular
+    // 1. Envia sinal de disparo para o celular selecionado
     let _ = AdbManager::trigger_shutter(serial.as_deref()).await;
 
     // 2. Aguarda 1.5s para o celular processar e salvar a imagem
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
+    let cam_id_clean = camera_id.clone().unwrap_or_else(|| "celular_adb".to_string());
+    let folder_name = if cam_id_clean == "celular_adb" || cam_id_clean == "celular" {
+        "fotos_celular".to_string()
+    } else if cam_id_clean.starts_with("fotos_") {
+        cam_id_clean.clone()
+    } else {
+        format!("fotos_{}", cam_id_clean)
+    };
+
     let target_dir = match &*state.current_session.read().await {
-        Some(s) if s.is_active => FfmpegManager::resolve_path(&s.session_path).join("fotos_celular"),
+        Some(s) if s.is_active => FfmpegManager::resolve_path(&s.session_path).join(&folder_name),
         _ => {
             let base_raw = state.base_output_dir.read().await.to_string_lossy().to_string();
             FfmpegManager::resolve_path(&base_raw).join("fotos_teste_celular")
@@ -125,7 +156,9 @@ pub async fn test_adb_photo_capture(
         state.snapshot_counter.fetch_add(1, Ordering::SeqCst) + 1
     };
 
-    let event = AdbManager::pull_latest_photo(&target_dir, remote_path.as_deref(), idx, serial.as_deref()).await?;
+    let mut event = AdbManager::pull_latest_photo(&target_dir, remote_path.as_deref(), idx, serial.as_deref()).await?;
+    event.camera_id = Some(cam_id_clean);
+    event.camera_name = Some(camera_name.unwrap_or_else(|| "Celular Android (ADB)".to_string()));
 
     // Registra tanto o nome remoto original quanto o nome local em seen_adb_photos para o polling worker não puxar duplicado
     {
@@ -254,9 +287,15 @@ pub async fn start_session(
         }
     }
 
-    // Configura e inicia o worker de monitoramento ADB se o celular estiver habilitado
+    // Configura e inicia o worker de monitoramento ADB se o celular estiver habilitado e cria pastas para celulares extras
     let adb_conf = state.adb_config.read().await.clone();
-    if adb_conf.enabled {
+    for extra_dev in &adb_conf.devices {
+        if extra_dev.enabled {
+            let extra_dir = session_dir.join(format!("fotos_{}", extra_dev.id));
+            let _ = fs::create_dir_all(&extra_dir);
+        }
+    }
+    if adb_conf.enabled || adb_conf.devices.iter().any(|d| d.enabled) {
         if !procs.adb_task_running.load(Ordering::SeqCst) {
             procs.adb_task_running.store(true, Ordering::SeqCst);
             AdbManager::start_polling_worker(app.clone(), (*state).clone());
@@ -349,24 +388,61 @@ pub async fn trigger_manual_snapshot(
         let session_dir = FfmpegManager::resolve_path(&session.session_path);
         let timestamp_str = Local::now().format("%Y%m%d_%H%M%S%.3f").to_string();
 
-        // 1. Disparo de celular via ADB
+        // 1. Disparo de celular principal e celulares extras via ADB em paralelo
         let adb_conf = state.adb_config.read().await.clone();
         let serial = state.adb_active_serial.read().await.clone();
         let app_adb = app.clone();
         let state_adb = (*state).clone();
+        let s_dir_adb = session_dir.clone();
         let adb_fut = async move {
             if adb_conf.enabled {
                 if let Err(err) = AdbManager::trigger_shutter(serial.as_deref()).await {
                     crate::notifications::NotificationsManager::notify(
                         Some(&app_adb),
                         &state_adb,
-                        "🚨 Erro no Disparo ADB (Celular)",
+                        "🚨 Erro no Disparo ADB (Celular Principal)",
                         &format!("Não foi possível acionar o obturador do celular no disparo #{}: {}", idx, err),
                         "error",
                         "adb_error",
                         Some("adb_shutter_err"),
                     )
                     .await;
+                }
+            }
+
+            // Dispara e coleta fotos dos celulares secundários habilitados
+            for extra_dev in adb_conf.devices {
+                if extra_dev.enabled {
+                    let app_extra = app_adb.clone();
+                    let s_dir_extra = s_dir_adb.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let target_serial = extra_dev
+                            .serial
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                let w = extra_dev.wifi_address.trim();
+                                if !w.is_empty() { Some(w) } else { None }
+                            });
+                        if let Some(serial_str) = target_serial {
+                            let _ = AdbManager::trigger_shutter(Some(serial_str)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+                            let dev_dir = s_dir_extra.join(format!("fotos_{}", extra_dev.id));
+                            let _ = tokio::fs::create_dir_all(&dev_dir).await;
+                            if let Ok(mut evt) = AdbManager::pull_latest_photo(
+                                &dev_dir,
+                                Some(&extra_dev.remote_path),
+                                idx,
+                                Some(serial_str),
+                            )
+                            .await
+                            {
+                                evt.camera_id = Some(extra_dev.id.clone());
+                                evt.camera_name = Some(extra_dev.name.clone());
+                                let _ = app_extra.emit("adb-new-photo", &evt);
+                            }
+                        }
+                    });
                 }
             }
         };
@@ -1154,6 +1230,42 @@ pub async fn trigger_desktop_notification(
     .await;
     Ok(evt)
 }
+
+/// Detecta automaticamente o contorno da peça impressa (Modo C) combinado com a altura da camada em mm (Modo B)
+#[tauri::command]
+pub async fn detect_layer_contour(
+    session_path: String,
+    camera_folder: String,
+    layer_height_mm: f32,
+) -> Result<crate::ffmpeg::LayerContourResult, String> {
+    FfmpegManager::detect_layer_contour(&session_path, &camera_folder, layer_height_mm).await
+}
+
+/// Analisa e iguala automaticamente a coloração (Modo B: Histogram Matching CDF + Modo C: ROI da Mesa/Peça)
+#[tauri::command]
+pub async fn analyze_color_match_roi(
+    session_path: String,
+    reference_folder: String,
+    target_folder: String,
+    roi_x: f32,
+    roi_y: f32,
+    roi_w: f32,
+    roi_h: f32,
+    strength_pct: f32,
+) -> Result<crate::ffmpeg::ColorMatchAnalysisResult, String> {
+    FfmpegManager::analyze_color_match_roi(
+        &session_path,
+        &reference_folder,
+        &target_folder,
+        roi_x,
+        roi_y,
+        roi_w,
+        roi_h,
+        strength_pct,
+    )
+    .await
+}
+
 
 
 

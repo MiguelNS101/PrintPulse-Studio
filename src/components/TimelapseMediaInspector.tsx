@@ -18,8 +18,16 @@ import {
   Info,
   Clock,
   HardDrive,
+  Zap,
+  Sparkles,
 } from 'lucide-react';
-import { VideoIntegrityResult, AdbPhotoEvent, SessionPhotoItem } from '../types';
+import {
+  VideoIntegrityResult,
+  AdbPhotoEvent,
+  SessionPhotoItem,
+  LayerZoomConfig,
+  ColorMatchConfig,
+} from '../types';
 import { TauriBridge, convertLocalFileSrc, isTauriEnvironment } from '../services/tauriBridge';
 
 interface TimelapseMediaInspectorProps {
@@ -37,8 +45,14 @@ interface TimelapseMediaInspectorProps {
     watermarkText?: string;
     watermarkPos?: 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right';
     watermarkOpacity?: number;
+    layerZoom?: LayerZoomConfig;
+    colorMatch?: ColorMatchConfig;
   };
   onRepairRequested?: () => Promise<void>;
+  isQuickPreview?: boolean;
+  isGeneratingQuickPreview?: boolean;
+  quickPreviewProgress?: number;
+  onQuickPreviewRequested?: () => Promise<void>;
 }
 
 export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = ({
@@ -50,6 +64,10 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
   onSelectVideo,
   filters,
   onRepairRequested,
+  isQuickPreview = false,
+  isGeneratingQuickPreview = false,
+  quickPreviewProgress = 0,
+  onQuickPreviewRequested,
 }) => {
   const bridge = TauriBridge.getInstance();
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -428,9 +446,37 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
           )}
         </div>
 
-        {/* Indicador de Integridade */}
-        <div className="flex items-center gap-2">
-          {activeMode === 'video' && integrityStatus && (
+        {/* Indicador de Integridade & Botão de Prévia Rápida */}
+        <div className="flex items-center flex-wrap gap-2">
+          {onQuickPreviewRequested && (
+            <button
+              type="button"
+              onClick={onQuickPreviewRequested}
+              disabled={isGeneratingQuickPreview}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-sm ${
+                isGeneratingQuickPreview
+                  ? 'bg-amber-950/80 text-amber-300 border border-amber-700/80 cursor-wait'
+                  : 'bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 shadow-amber-500/20 active:scale-95'
+              }`}
+              title="Gera instantaneamente um vídeo MP4 em baixa resolução (480p) da sessão atual para revisão rápida de cortes, layout e filtros"
+            >
+              <Zap className={`w-3.5 h-3.5 fill-current ${isGeneratingQuickPreview ? 'animate-bounce' : ''}`} />
+              <span>
+                {isGeneratingQuickPreview
+                  ? `Gerando Prévia (${quickPreviewProgress}%)...`
+                  : '⚡ Prévia Rápida (480p)'}
+              </span>
+            </button>
+          )}
+
+          {activeMode === 'video' && isQuickPreview && (
+            <span className="px-2.5 py-1 rounded-lg bg-amber-950/80 border border-amber-700/80 text-amber-300 text-[11px] font-mono font-bold flex items-center gap-1.5">
+              <Zap className="w-3.5 h-3.5 text-amber-400 fill-current" />
+              <span>PRÉVIA RÁPIDA (854x480)</span>
+            </span>
+          )}
+
+          {activeMode === 'video' && integrityStatus && !isQuickPreview && (
             <div
               className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono flex items-center gap-1.5 ${
                 integrityStatus.isValid
@@ -494,6 +540,27 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
 
       {/* ÁREA CENTRAL DO VISUALIZADOR */}
       <div className="relative rounded-2xl overflow-hidden border border-slate-800 bg-black aspect-video max-h-[480px] mx-auto shadow-2xl flex items-center justify-center">
+        {isGeneratingQuickPreview && (
+          <div className="absolute inset-0 z-40 bg-slate-950/85 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center space-y-3">
+            <div className="w-10 h-10 rounded-full border-3 border-amber-400 border-t-transparent animate-spin" />
+            <div className="space-y-1 max-w-sm">
+              <p className="text-sm font-bold text-amber-300 flex items-center justify-center gap-1.5">
+                <Zap className="w-4 h-4 fill-current" />
+                <span>Compilando Prévia Rápida (480p)... {quickPreviewProgress}%</span>
+              </p>
+              <p className="text-xs text-slate-400">
+                Aplicando layout, corte e filtros visuais em baixa resolução para revisão instantânea.
+              </p>
+            </div>
+            <div className="w-64 bg-slate-900 h-2 rounded-full overflow-hidden border border-slate-800">
+              <div
+                className="bg-gradient-to-r from-amber-400 to-orange-500 h-full transition-all duration-150"
+                style={{ width: `${Math.max(5, quickPreviewProgress)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {activeMode === 'video' ? (
           isVideoLoading ? (
             <div className="text-center p-8 space-y-3 text-cyan-400">
@@ -501,33 +568,53 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
               <p className="text-xs font-mono">Carregando vídeo MP4 na memória para reprodução...</p>
             </div>
           ) : resolvedVideoSrc ? (
-            <video
-              key={resolvedVideoSrc}
-              ref={videoRef}
-              src={resolvedVideoSrc}
-              loop={isLooping}
-              muted={isMuted}
-              playsInline
-              onLoadedMetadata={() => {
-                if (videoRef.current && isFinite(videoRef.current.duration) && videoRef.current.duration > 0) {
-                  setDuration(videoRef.current.duration);
-                }
-              }}
-              onPlay={() => setIsPlaying(true)}
-              onPause={() => setIsPlaying(false)}
-              onTimeUpdate={handleTimeUpdate}
-              onEnded={() => setIsPlaying(false)}
-              className="w-full h-full object-contain"
-            />
+            <div className="relative w-full h-full flex items-center justify-center">
+              <video
+                key={resolvedVideoSrc}
+                ref={videoRef}
+                src={resolvedVideoSrc}
+                loop={isLooping}
+                muted={isMuted}
+                autoPlay
+                playsInline
+                onLoadedMetadata={() => {
+                  if (videoRef.current && isFinite(videoRef.current.duration) && videoRef.current.duration > 0) {
+                    setDuration(videoRef.current.duration);
+                  }
+                }}
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+                onTimeUpdate={handleTimeUpdate}
+                onEnded={() => setIsPlaying(false)}
+                className="w-full h-full object-contain"
+              />
+              {isQuickPreview && (
+                <div className="absolute top-3 right-3 z-20 px-2.5 py-1 rounded-lg bg-amber-950/85 border border-amber-600/80 text-amber-300 text-[10px] font-mono font-bold flex items-center gap-1.5 shadow-lg backdrop-blur-sm">
+                  <Sparkles className="w-3 h-3 text-amber-400" />
+                  <span>PRÉVIA RÁPIDA 480p (REVISÃO INSTANTÂNEA)</span>
+                </div>
+              )}
+            </div>
           ) : (
-            <div className="text-center p-8 space-y-3 text-slate-500">
+            <div className="text-center p-8 space-y-4 text-slate-500">
               <Film className="w-12 h-12 mx-auto text-slate-700" />
               <div>
                 <p className="text-sm font-semibold text-slate-300">Nenhum vídeo compilado ainda</p>
-                <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
-                  Clique no botão <strong>RENDERIZAR</strong> abaixo para compilar as fotos em MP4 ou use a aba <strong>Fotos Originais</strong> para inspecionar os frames.
+                <p className="text-xs text-slate-500 max-w-md mx-auto mt-1">
+                  Gere uma <strong>Prévia Rápida (480p)</strong> em segundos para revisar o timelapse agora mesmo ou clique em <strong>RENDERIZAR</strong> para exportar na resolução final.
                 </p>
               </div>
+              {onQuickPreviewRequested && (
+                <button
+                  type="button"
+                  onClick={onQuickPreviewRequested}
+                  disabled={isGeneratingQuickPreview}
+                  className="mx-auto px-4 py-2 rounded-xl text-xs font-bold bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 flex items-center gap-2 shadow-lg shadow-amber-500/20 transition-all active:scale-95"
+                >
+                  <Zap className="w-4 h-4 fill-current" />
+                  <span>⚡ Gerar Prévia Rápida Agora (480p)</span>
+                </button>
+              )}
             </div>
           )
         ) : (
@@ -562,13 +649,25 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
                       }
                     }
                   }}
-                  className={`w-full h-full object-contain transition-all duration-75 ${
+                  className={`w-full h-full object-contain transition-all duration-150 ${
                     isImageLoading ? 'opacity-40' : 'opacity-100'
                   }`}
                   style={{
                     filter: `brightness(${1 + filters.brightness / 100}) contrast(${filters.contrast / 100}) saturate(${filters.saturation / 100}) ${
                       filters.sharpen ? 'drop-shadow(0 0 1px rgba(255,255,255,0.4))' : ''
                     }`,
+                    transform: filters.layerZoom?.enabled
+                      ? (() => {
+                          const z = filters.layerZoom.zoomFactor || 1.8;
+                          const ratio = filteredPhotos.length > 1 ? currentFrameIdx / (filteredPhotos.length - 1) : 0;
+                          const curY =
+                            filters.layerZoom.startYPercent +
+                            (filters.layerZoom.endYPercent - filters.layerZoom.startYPercent) * ratio;
+                          const tx = (50 - filters.layerZoom.centerXPercent) * (z - 1) * 0.65;
+                          const ty = (50 - curY) * (z - 1) * 0.65;
+                          return `scale(${z.toFixed(2)}) translate(${tx.toFixed(1)}%, ${ty.toFixed(1)}%)`;
+                        })()
+                      : undefined,
                   }}
                 />
               ) : (
@@ -578,10 +677,27 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
                 </div>
               )}
 
-              {/* Informações Sobrepostas do Frame */}
-              <div className="absolute top-3 left-3 bg-black/75 backdrop-blur-md border border-white/10 px-2.5 py-1 rounded-lg text-[10px] font-mono text-cyan-300 flex items-center gap-2 shadow">
+              {/* Informações Sobrepostas do Frame + Altura Física da Camada */}
+              <div className="absolute top-3 left-3 bg-black/75 backdrop-blur-md border border-white/10 px-2.5 py-1 rounded-lg text-[10px] font-mono text-cyan-300 flex flex-wrap items-center gap-2 shadow">
                 <span>{(activePhoto as any).cameraName || activePhoto.filename}</span>
-                <span className="text-slate-400">#{(activePhoto as any).snapshotIndex || currentFrameIdx + 1}</span>
+                <span className="text-slate-400">Camada #{(activePhoto as any).snapshotIndex || currentFrameIdx + 1}</span>
+                <span className="text-emerald-400 font-bold">
+                  Z = {(
+                    (((activePhoto as any).snapshotIndex || currentFrameIdx + 1) as number) *
+                    (filters.layerZoom?.layerHeightMm || 0.2)
+                  ).toFixed(2)}
+                  mm
+                </span>
+                {filters.layerZoom?.enabled && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-600 text-emerald-300 font-bold">
+                    🔍 Zoom {filters.layerZoom.zoomFactor.toFixed(1)}x Ativo
+                  </span>
+                )}
+                {filters.colorMatch?.enabled && (
+                  <span className="px-1.5 py-0.5 rounded bg-purple-950/90 border border-purple-600 text-purple-300 font-bold">
+                    🎨 Color Match ({filters.colorMatch.strength}%)
+                  </span>
+                )}
                 {imageLoadError && (
                   <span className="text-rose-400 font-sans font-bold flex items-center gap-1">
                     <AlertTriangle className="w-3 h-3" /> Falha no carregamento nativo

@@ -55,6 +55,39 @@ pub struct CameraConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AdbDeviceTarget {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, alias = "connection_mode")]
+    pub connection_mode: String,
+    #[serde(default, alias = "wifi_address")]
+    pub wifi_address: String,
+    #[serde(default = "default_remote_path", alias = "remote_path")]
+    pub remote_path: String,
+    #[serde(default)]
+    pub serial: Option<String>,
+    #[serde(default, alias = "is_connected")]
+    pub is_connected: bool,
+    #[serde(default, alias = "device_model")]
+    pub device_model: Option<String>,
+    #[serde(default, alias = "battery_level")]
+    pub battery_level: Option<u8>,
+    #[serde(default = "default_true", alias = "sync_shutter_on_trigger")]
+    pub sync_shutter_on_trigger: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_remote_path() -> String {
+    "/sdcard/DCIM/OpenCamera".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AdbConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -66,6 +99,8 @@ pub struct AdbConfig {
     pub remote_path: String,     // "/sdcard/DCIM/OpenCamera"
     #[serde(default = "default_poll_interval", alias = "poll_interval_ms")]
     pub poll_interval_ms: u64,   // Padrão 250ms
+    #[serde(default)]
+    pub devices: Vec<AdbDeviceTarget>,
 }
 
 fn default_poll_interval() -> u64 {
@@ -80,6 +115,7 @@ impl Default for AdbConfig {
             wifi_address: "192.168.1.100:5555".to_string(),
             remote_path: "/sdcard/DCIM/OpenCamera".to_string(),
             poll_interval_ms: 250,
+            devices: Vec::new(),
         }
     }
 }

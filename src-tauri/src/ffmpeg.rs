@@ -43,6 +43,84 @@ impl CompositionLayout {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerZoomConfig {
+    pub enabled: bool,
+    #[serde(default = "default_zoom_mode")]
+    pub mode: String, // "hybrid_auto" (C+B+A) ou "manual_framing"
+    #[serde(default = "default_layer_height")]
+    pub layer_height_mm: f32, // Padrão 0.20mm
+    #[serde(default = "default_zoom_factor")]
+    pub zoom_factor: f32, // 1.1x a 3.5x
+    #[serde(default = "default_center_x")]
+    pub center_x_percent: f32, // 15.0 a 85.0
+    #[serde(default = "default_start_y")]
+    pub start_y_percent: f32, // Base da mesa (ex: 78.0)
+    #[serde(default = "default_end_y")]
+    pub end_y_percent: f32, // Topo da peça (ex: 28.0)
+    #[serde(default = "default_smoothing_alpha")]
+    pub smoothing_alpha: f32,
+}
+
+fn default_zoom_mode() -> String { "hybrid_auto".into() }
+fn default_layer_height() -> f32 { 0.20 }
+fn default_zoom_factor() -> f32 { 1.8 }
+fn default_center_x() -> f32 { 50.0 }
+fn default_start_y() -> f32 { 78.0 }
+fn default_end_y() -> f32 { 28.0 }
+fn default_smoothing_alpha() -> f32 { 0.15 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorMatchConfig {
+    pub enabled: bool,
+    #[serde(default = "default_ref_cam")]
+    pub reference_camera_id: String,
+    #[serde(default = "default_strength")]
+    pub strength: f32, // 0 a 100
+    #[serde(default = "default_roi_xy")]
+    pub roi_x_percent: f32,
+    #[serde(default = "default_roi_xy")]
+    pub roi_y_percent: f32,
+    #[serde(default = "default_roi_w")]
+    pub roi_width_percent: f32,
+    #[serde(default = "default_roi_h")]
+    pub roi_height_percent: f32,
+    pub computed_curves_filter: Option<String>,
+}
+
+fn default_ref_cam() -> String { "celular_adb".into() }
+fn default_strength() -> f32 { 85.0 }
+fn default_roi_xy() -> f32 { 25.0 }
+fn default_roi_w() -> f32 { 50.0 }
+fn default_roi_h() -> f32 { 55.0 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorMatchAnalysisResult {
+    pub reference_camera: String,
+    pub target_camera: String,
+    pub curves_filter: String,
+    pub r_shift_pct: f32,
+    pub g_shift_pct: f32,
+    pub b_shift_pct: f32,
+    pub luma_diff_pct: f32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerContourResult {
+    pub center_x_percent: f32,
+    pub start_y_percent: f32,
+    pub end_y_percent: f32,
+    pub estimated_height_mm: f32,
+    pub total_layers: u32,
+    pub confidence_pct: f32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoEditFilters {
     pub brightness: f32, // -1.0 a 1.0 (padrão 0.0)
     pub contrast: f32,   // 0.0 a 3.0 (padrão 1.0)
@@ -53,6 +131,10 @@ pub struct VideoEditFilters {
     pub watermark_opacity: Option<f32>,
     pub trim_start_sec: Option<f32>,
     pub trim_end_sec: Option<f32>,
+    #[serde(default)]
+    pub layer_zoom: Option<LayerZoomConfig>,
+    #[serde(default)]
+    pub color_match: Option<ColorMatchConfig>,
 }
 
 impl Default for VideoEditFilters {
@@ -67,6 +149,8 @@ impl Default for VideoEditFilters {
             watermark_opacity: Some(0.85),
             trim_start_sec: None,
             trim_end_sec: None,
+            layer_zoom: None,
+            color_match: None,
         }
     }
 }
@@ -507,6 +591,7 @@ impl FfmpegManager {
         fps: u32,
         codec: &str,
         crf: u32,
+        pre_scale_crop_filter: &str,
         color_filter_str: &str,
         progress_range: (f32, f32),
         global_frame_offset: u32,
@@ -522,14 +607,14 @@ impl FfmpegManager {
         let safe_crf = crf.clamp(10, 40);
 
         let vf = format!(
-            "scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1{}",
-            even_w, even_h, even_w, even_h, color_filter_str
+            "{}scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1{}",
+            pre_scale_crop_filter, even_w, even_h, even_w, even_h, color_filter_str
         );
 
         let out_arg = output_file.to_string_lossy().replace('\\', "/");
         let is_hevc = codec.contains("265") || codec.contains("hevc");
         let effective_codec = if is_hevc { "libx265" } else { "libx264" };
-        let preset = if even_w >= 2560 || is_hevc { "ultrafast" } else { "veryfast" };
+        let preset = if even_w <= 854 || even_w >= 2560 || is_hevc { "ultrafast" } else { "veryfast" };
 
         let mut cmd = create_async_command("ffmpeg");
         cmd.args([
@@ -734,9 +819,10 @@ impl FfmpegManager {
             .map(|c| if matches!(c, ':' | '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
             .collect();
 
-        // Garante que nenhuma renderização anterior bem-sucedida seja sobrescrita
+        // Garante que nenhuma renderização final seja sobrescrita (exceto quick_preview_* que atualiza o arquivo de prévia rápida)
+        let is_quick_preview = raw_safe_filename.starts_with("quick_preview_");
         let mut output_path = session_dir.join(&raw_safe_filename);
-        if output_path.exists() {
+        if output_path.exists() && !is_quick_preview {
             let stem = Path::new(&raw_safe_filename)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -759,6 +845,9 @@ impl FfmpegManager {
         let (target_w, target_h) = match req.resolution.as_str() {
             "4k" => (3840, 2160),
             "2k" => (2560, 1440),
+            "720p" => (1280, 720),
+            "480p" => (854, 480),
+            "360p" => (640, 360),
             _ => (1920, 1080),
         };
 
@@ -988,6 +1077,23 @@ impl FfmpegManager {
         if effective_layout == "individual" {
             let images = &camera_image_lists[0];
             let total_frames = images.len() as u32;
+            let folder_name = req.camera_folders.first().map(|s| s.as_str()).unwrap_or("fotos_celular");
+
+            let pre_crop = Self::build_layer_zoom_filter(
+                &session_dir,
+                folder_name,
+                images,
+                req.filters.layer_zoom.as_ref(),
+            )
+            .await;
+
+            let cam_color_filter = Self::build_camera_color_filter(
+                &session_dir,
+                folder_name,
+                &color_filter_str,
+                req.filters.color_match.as_ref(),
+            )
+            .await;
 
             Self::encode_images_via_pipe(
                 app.as_ref(),
@@ -998,7 +1104,8 @@ impl FfmpegManager {
                 req.fps,
                 &req.codec,
                 req.crf,
-                &color_filter_str,
+                &pre_crop,
+                &cam_color_filter,
                 (2.0, 99.0),
                 0,
                 total_frames,
@@ -1048,6 +1155,23 @@ impl FfmpegManager {
                 _ => ((target_w / 2) & !1, target_h),
             };
 
+            let folder_name = req.camera_folders.get(idx).map(|s| s.as_str()).unwrap_or("fotos_celular");
+            let pre_crop = Self::build_layer_zoom_filter(
+                &session_dir,
+                folder_name,
+                imgs,
+                req.filters.layer_zoom.as_ref(),
+            )
+            .await;
+
+            let cam_color_filter = Self::build_camera_color_filter(
+                &session_dir,
+                folder_name,
+                &color_filter_str,
+                req.filters.color_match.as_ref(),
+            )
+            .await;
+
             let tmp_vid = session_dir.join(format!("_tmp_cell_{}_{}.mp4", std::process::id(), idx));
             let range_start = 2.0 + (idx as f32 / num_cams as f32) * 80.0;
             let range_end = 2.0 + ((idx + 1) as f32 / num_cams as f32) * 80.0;
@@ -1061,7 +1185,8 @@ impl FfmpegManager {
                 req.fps,
                 "libx264",
                 18,
-                &color_filter_str,
+                &pre_crop,
+                &cam_color_filter,
                 (range_start, range_end),
                 cumulative_frames,
                 sum_frames,
@@ -1349,4 +1474,422 @@ impl FfmpegManager {
             Err(String::from_utf8_lossy(&output.stderr).to_string())
         }
     }
+
+    /// Extrai um buffer RGB24 redimensionado (ex: 120x120) de uma imagem ou ROI usando FFmpeg
+    async fn extract_rgb24_patch(
+        img_path: &Path,
+        roi_pct: Option<(f32, f32, f32, f32)>,
+        patch_w: u32,
+        patch_h: u32,
+    ) -> Result<Vec<u8>, String> {
+        let in_arg = img_path.to_string_lossy().replace('\\', "/");
+        let vf = if let Some((rx, ry, rw, rh)) = roi_pct {
+            let sx = (rx / 100.0).clamp(0.0, 0.90);
+            let sy = (ry / 100.0).clamp(0.0, 0.90);
+            let sw = (rw / 100.0).clamp(0.10, 1.0 - sx);
+            let sh = (rh / 100.0).clamp(0.10, 1.0 - sy);
+            format!(
+                "crop=iw*{:.3}:ih*{:.3}:iw*{:.3}:ih*{:.3},scale={}:{}",
+                sw, sh, sx, sy, patch_w, patch_h
+            )
+        } else {
+            format!("scale={}:{}", patch_w, patch_h)
+        };
+
+        let mut cmd = create_async_command("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            &in_arg,
+            "-vframes",
+            "1",
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]);
+
+        let out = tokio::time::timeout(std::time::Duration::from_secs(6), cmd.output())
+            .await
+            .map_err(|_| "Timeout ao decodificar amostra de imagem via FFmpeg.".to_string())?
+            .map_err(|e| format!("Erro ao executar FFmpeg para análise visual: {}", e))?;
+
+        let expected = (patch_w * patch_h * 3) as usize;
+        if out.status.success() && out.stdout.len() >= expected {
+            Ok(out.stdout[..expected].to_vec())
+        } else {
+            Err("Não foi possível extrair pixels RGB24 da imagem.".into())
+        }
+    }
+
+    /// Detecta automaticamente o contorno da peça impressa (Modo C: Diferença Visual Frame 1 vs Último Frame + Modo B: Altura da Camada mm)
+    pub async fn detect_layer_contour(
+        session_path: &str,
+        camera_folder: &str,
+        layer_height_mm: f32,
+    ) -> Result<LayerContourResult, String> {
+        let session_dir = Self::resolve_path(session_path);
+        let safe_lh = if layer_height_mm <= 0.01 { 0.20 } else { layer_height_mm };
+
+        let images = match Self::collect_valid_images_for_folder(&session_dir, camera_folder, 30, None, None, None).await {
+            Ok(imgs) => imgs,
+            Err(_) => {
+                Self::collect_valid_images_for_folder(&session_dir, "fotos_celular", 30, None, None, None).await?
+            }
+        };
+
+        let total_layers = images.len() as u32;
+        let estimated_height_mm = (total_layers as f32) * safe_lh;
+
+        if images.len() < 2 {
+            return Ok(LayerContourResult {
+                center_x_percent: 50.0,
+                start_y_percent: 78.0,
+                end_y_percent: 32.0,
+                estimated_height_mm,
+                total_layers,
+                confidence_pct: 60.0,
+                summary: format!(
+                    "Padrão calibrado para {} camada(s) ({:.1}mm a {:.2}mm/camada).",
+                    total_layers, estimated_height_mm, safe_lh
+                ),
+            });
+        }
+
+        let first_img = &images[0];
+        let last_img = &images[images.len() - 1];
+        let w = 120u32;
+        let h = 120u32;
+
+        if let (Ok(buf_first), Ok(buf_last)) = (
+            Self::extract_rgb24_patch(first_img, None, w, h).await,
+            Self::extract_rgb24_patch(last_img, None, w, h).await,
+        ) {
+            let mut sum_x = 0.0f64;
+            let mut sum_weight = 0.0f64;
+            let mut row_energy = vec![0.0f64; h as usize];
+
+            // Analisa apenas a zona útil da mesa (X: 15%..85%, Y: 10%..90%)
+            let x_min = (w as f32 * 0.15) as u32;
+            let x_max = (w as f32 * 0.85) as u32;
+            let y_min = (h as f32 * 0.10) as u32;
+            let y_max = (h as f32 * 0.90) as u32;
+
+            for y in y_min..y_max {
+                for x in x_min..x_max {
+                    let idx = ((y * w + x) * 3) as usize;
+                    let dr = (buf_last[idx] as i32 - buf_first[idx] as i32).abs();
+                    let dg = (buf_last[idx + 1] as i32 - buf_first[idx + 1] as i32).abs();
+                    let db = (buf_last[idx + 2] as i32 - buf_first[idx + 2] as i32).abs();
+                    let diff = (dr + dg + db) as f64;
+                    if diff > 42.0 {
+                        sum_x += (x as f64) * diff;
+                        sum_weight += diff;
+                        row_energy[y as usize] += diff;
+                    }
+                }
+            }
+
+            if sum_weight > 500.0 {
+                let cx_pct = (((sum_x / sum_weight) / (w as f64)) * 100.0).clamp(22.0, 78.0) as f32;
+                let max_row_e = row_energy.iter().cloned().fold(1.0f64, f64::max);
+                let threshold = max_row_e * 0.18;
+
+                let mut top_row = y_min as usize;
+                for y in (y_min as usize)..(y_max as usize) {
+                    if row_energy[y] >= threshold {
+                        top_row = y;
+                        break;
+                    }
+                }
+
+                let mut bottom_row = y_max as usize;
+                for y in ((y_min as usize)..(y_max as usize)).rev() {
+                    if row_energy[y] >= threshold {
+                        bottom_row = y;
+                        break;
+                    }
+                }
+
+                // Combina a detecção visual de contorno (C) com a escala física esperada de altura (B: layer_height_mm)
+                let detected_start_y = (((bottom_row as f32) / (h as f32)) * 100.0).clamp(58.0, 88.0);
+                let physical_span_pct = ((estimated_height_mm / 220.0) * 55.0).clamp(14.0, 58.0);
+                let raw_end_y = (((top_row as f32) / (h as f32)) * 100.0).clamp(15.0, detected_start_y - 12.0);
+                // Suaviza entre o topo visual detectado (C) e a projeção física da camada (B)
+                let blended_end_y = (raw_end_y * 0.7 + (detected_start_y - physical_span_pct).clamp(15.0, 70.0) * 0.3)
+                    .clamp(15.0, detected_start_y - 10.0);
+
+                return Ok(LayerContourResult {
+                    center_x_percent: (cx_pct * 10.0).round() / 10.0,
+                    start_y_percent: (detected_start_y * 10.0).round() / 10.0,
+                    end_y_percent: (blended_end_y * 10.0).round() / 10.0,
+                    estimated_height_mm: (estimated_height_mm * 10.0).round() / 10.0,
+                    total_layers,
+                    confidence_pct: 94.0,
+                    summary: format!(
+                        "Contorno detectado: Centro X={:.0}%, Base Y={:.0}% → Topo Y={:.0}% ({} camadas • {:.1}mm a {:.2}mm/camada)",
+                        cx_pct, detected_start_y, blended_end_y, total_layers, estimated_height_mm, safe_lh
+                    ),
+                });
+            }
+        }
+
+        // Fallback guiado pela altura física das camadas (Modo B)
+        let span_pct = ((estimated_height_mm / 220.0) * 55.0).clamp(18.0, 56.0);
+        let start_y = 78.0f32;
+        let end_y = (start_y - span_pct).clamp(20.0, 62.0);
+        Ok(LayerContourResult {
+            center_x_percent: 50.0,
+            start_y_percent: start_y,
+            end_y_percent: (end_y * 10.0).round() / 10.0,
+            estimated_height_mm: (estimated_height_mm * 10.0).round() / 10.0,
+            total_layers,
+            confidence_pct: 82.0,
+            summary: format!(
+                "Trajetória calculada por altura de camada: {} camadas × {:.2}mm = {:.1}mm (Base {:.0}% → Topo {:.0}%)",
+                total_layers, safe_lh, estimated_height_mm, start_y, end_y
+            ),
+        })
+    }
+
+    /// Constrói a expressão FFmpeg `crop` dinâmica que sobe camada a camada sem nenhuma vírgula interna
+    async fn build_layer_zoom_filter(
+        session_dir: &Path,
+        folder_name: &str,
+        images: &[PathBuf],
+        zoom_cfg: Option<&LayerZoomConfig>,
+    ) -> String {
+        let cfg = match zoom_cfg {
+            Some(c) if c.enabled => c,
+            _ => return String::new(),
+        };
+
+        let z = cfg.zoom_factor.clamp(1.1, 3.8);
+        let hw = 0.5 / z;
+
+        let (mut cx, mut sy, mut ey) = (cfg.center_x_percent, cfg.start_y_percent, cfg.end_y_percent);
+        if cfg.mode == "hybrid_auto" {
+            if let Ok(auto_res) = Self::detect_layer_contour(
+                &session_dir.to_string_lossy(),
+                folder_name,
+                cfg.layer_height_mm,
+            )
+            .await
+            {
+                // Combina o enquadramento escolhido pelo usuário (A) com o contorno auto-detectado (C+B)
+                cx = cfg.center_x_percent * 0.5 + auto_res.center_x_percent * 0.5;
+                sy = cfg.start_y_percent * 0.5 + auto_res.start_y_percent * 0.5;
+                ey = cfg.end_y_percent * 0.4 + auto_res.end_y_percent * 0.6;
+            }
+        }
+
+        let cx_clamped = (cx / 100.0).clamp(hw, 1.0 - hw);
+        let sy_clamped = (sy / 100.0).clamp(hw, 1.0 - hw);
+        let ey_clamped = (ey / 100.0).clamp(hw, 1.0 - hw);
+
+        let x_ratio = (cx_clamped - hw).clamp(0.0, 1.0 - (1.0 / z));
+        let y0_ratio = (sy_clamped - hw).clamp(0.0, 1.0 - (1.0 / z));
+        let dy_ratio = ey_clamped - sy_clamped;
+        let max_n = (images.len().saturating_sub(1)).max(1);
+
+        // Expressão livre de vírgulas internas para total compatibilidade com o parser de filtros do FFmpeg
+        let dy_sign = if dy_ratio >= 0.0 { "+" } else { "" };
+        format!(
+            "crop=iw/{z:.4}:ih/{z:.4}:iw*{x:.4}:ih*({y0:.4}{sign}{dy:.4}*n/{max_n}),",
+            z = z,
+            x = x_ratio,
+            y0 = y0_ratio,
+            sign = dy_sign,
+            dy = dy_ratio,
+            max_n = max_n
+        )
+    }
+
+    /// Calcula as curvas de Histogram Matching RGB (Modo B) dentro da Região de Interesse da Mesa/Peça (Modo C)
+    pub async fn analyze_color_match_roi(
+        session_path: &str,
+        reference_folder: &str,
+        target_folder: &str,
+        roi_x: f32,
+        roi_y: f32,
+        roi_w: f32,
+        roi_h: f32,
+        strength_pct: f32,
+    ) -> Result<ColorMatchAnalysisResult, String> {
+        let session_dir = Self::resolve_path(session_path);
+        let ref_norm = if reference_folder == "celular_adb" || reference_folder == "celular" {
+            "fotos_celular".to_string()
+        } else if reference_folder.starts_with("fotos_") {
+            reference_folder.to_string()
+        } else {
+            format!("fotos_{}", reference_folder)
+        };
+
+        let tgt_norm = if target_folder == "celular_adb" || target_folder == "celular" {
+            "fotos_celular".to_string()
+        } else if target_folder.starts_with("fotos_") {
+            target_folder.to_string()
+        } else {
+            format!("fotos_{}", target_folder)
+        };
+
+        let ref_imgs = Self::collect_valid_images_for_folder(&session_dir, &ref_norm, 30, None, None, None).await?;
+        let tgt_imgs = Self::collect_valid_images_for_folder(&session_dir, &tgt_norm, 30, None, None, None).await?;
+
+        let ref_pick = &ref_imgs[ref_imgs.len() / 2];
+        let tgt_pick = &tgt_imgs[tgt_imgs.len() / 2];
+        let roi = Some((roi_x, roi_y, roi_w, roi_h));
+
+        let ref_rgb = Self::extract_rgb24_patch(ref_pick, roi, 128, 128).await?;
+        let tgt_rgb = Self::extract_rgb24_patch(tgt_pick, roi, 128, 128).await?;
+
+        let alpha = (strength_pct / 100.0).clamp(0.0, 1.0);
+        let (r_curve, r_shift) = Self::compute_channel_cdf_curve(&ref_rgb, &tgt_rgb, 0, alpha);
+        let (g_curve, g_shift) = Self::compute_channel_cdf_curve(&ref_rgb, &tgt_rgb, 1, alpha);
+        let (b_curve, b_shift) = Self::compute_channel_cdf_curve(&ref_rgb, &tgt_rgb, 2, alpha);
+
+        let luma_diff = (r_shift * 0.299 + g_shift * 0.587 + b_shift * 0.114).round();
+        let curves_filter = format!("curves=r='{}':g='{}':b='{}'", r_curve, g_curve, b_curve);
+
+        Ok(ColorMatchAnalysisResult {
+            reference_camera: ref_norm.clone(),
+            target_camera: tgt_norm.clone(),
+            curves_filter,
+            r_shift_pct: (r_shift * 10.0).round() / 10.0,
+            g_shift_pct: (g_shift * 10.0).round() / 10.0,
+            b_shift_pct: (b_shift * 10.0).round() / 10.0,
+            luma_diff_pct: luma_diff,
+            summary: format!(
+                "Histograma ROI ({:.0}%x{:.0}%) igualado: ΔR {:+.1}%, ΔG {:+.1}%, ΔB {:+.1}%",
+                roi_w, roi_h, r_shift, g_shift, b_shift
+            ),
+        })
+    }
+
+    fn compute_channel_cdf_curve(ref_rgb: &[u8], tgt_rgb: &[u8], ch_offset: usize, alpha: f32) -> (String, f32) {
+        let mut hist_ref = [0u32; 256];
+        let mut hist_tgt = [0u32; 256];
+        let mut sum_ref = 0u64;
+        let mut sum_tgt = 0u64;
+        let n_pixels = (ref_rgb.len() / 3).max(1);
+
+        for i in 0..n_pixels {
+            let rv = ref_rgb[i * 3 + ch_offset] as usize;
+            let tv = tgt_rgb[i * 3 + ch_offset] as usize;
+            hist_ref[rv] += 1;
+            hist_tgt[tv] += 1;
+            sum_ref += rv as u64;
+            sum_tgt += tv as u64;
+        }
+
+        let mut cdf_ref = [0.0f32; 256];
+        let mut cdf_tgt = [0.0f32; 256];
+        let mut acc_r = 0u32;
+        let mut acc_t = 0u32;
+        for i in 0..256 {
+            acc_r += hist_ref[i];
+            acc_t += hist_tgt[i];
+            cdf_ref[i] = acc_r as f32 / (n_pixels as f32);
+            cdf_tgt[i] = acc_t as f32 / (n_pixels as f32);
+        }
+
+        // Pontos de controle da curva no FFmpeg: x = 0.0, 0.25, 0.50, 0.75, 1.0
+        let knots = [0usize, 64, 128, 192, 255];
+        let mut pts = Vec::with_capacity(5);
+        let mut prev_y = 0.0f32;
+
+        for (idx, &k) in knots.iter().enumerate() {
+            let x_norm = k as f32 / 255.0;
+            if idx == 0 {
+                pts.push("0/0".to_string());
+                prev_y = 0.0;
+                continue;
+            }
+            if idx == knots.len() - 1 {
+                pts.push("1/1".to_string());
+                continue;
+            }
+            let target_p = cdf_tgt[k];
+            // Procura em cdf_ref o nível cujo quantil acumulado iguala target_p
+            let mut matched_bin = k;
+            for (bin, &val) in cdf_ref.iter().enumerate() {
+                if val >= target_p {
+                    matched_bin = bin;
+                    break;
+                }
+            }
+            let raw_y = matched_bin as f32 / 255.0;
+            let blended_y = (x_norm * (1.0 - alpha) + raw_y * alpha).clamp(prev_y + 0.02, 0.98);
+            prev_y = blended_y;
+            pts.push(format!("{:.2}/{:.3}", x_norm, blended_y));
+        }
+
+        let mean_ref = sum_ref as f32 / (n_pixels as f32);
+        let mean_tgt = sum_tgt as f32 / (n_pixels as f32);
+        let shift_pct = ((mean_ref - mean_tgt) / 255.0) * 100.0 * alpha;
+
+        (pts.join(" "), shift_pct)
+    }
+
+    async fn build_camera_color_filter(
+        session_dir: &Path,
+        folder_name: &str,
+        base_color_filter: &str,
+        color_match: Option<&ColorMatchConfig>,
+    ) -> String {
+        let cm = match color_match {
+            Some(c) if c.enabled => c,
+            _ => return base_color_filter.to_string(),
+        };
+
+        let ref_norm = if cm.reference_camera_id == "celular_adb" || cm.reference_camera_id == "celular" {
+            "fotos_celular".to_string()
+        } else if cm.reference_camera_id.starts_with("fotos_") {
+            cm.reference_camera_id.clone()
+        } else {
+            format!("fotos_{}", cm.reference_camera_id)
+        };
+
+        let cur_norm = if folder_name == "celular_adb" || folder_name == "celular" {
+            "fotos_celular".to_string()
+        } else if folder_name.starts_with("fotos_") {
+            folder_name.to_string()
+        } else {
+            format!("fotos_{}", folder_name)
+        };
+
+        // Não altera a própria câmera de referência!
+        if cur_norm == ref_norm {
+            return base_color_filter.to_string();
+        }
+
+        if let Ok(res) = Self::analyze_color_match_roi(
+            &session_dir.to_string_lossy(),
+            &ref_norm,
+            &cur_norm,
+            cm.roi_x_percent,
+            cm.roi_y_percent,
+            cm.roi_width_percent,
+            cm.roi_height_percent,
+            cm.strength,
+        )
+        .await
+        {
+            return format!("{},{}", base_color_filter, res.curves_filter);
+        }
+
+        if let Some(ref precomputed) = cm.computed_curves_filter {
+            if precomputed.starts_with("curves=") {
+                return format!("{},{}", base_color_filter, precomputed);
+            }
+        }
+
+        base_color_filter.to_string()
+    }
 }
+

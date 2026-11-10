@@ -38,6 +38,10 @@ pub struct AdbPhotoEvent {
     pub preview_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "remote_filename", alias = "remoteFilename")]
     pub remote_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "camera_id", alias = "cameraId")]
+    pub camera_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "camera_name", alias = "cameraName")]
+    pub camera_name: Option<String>,
 }
 
 pub struct AdbManager;
@@ -269,6 +273,85 @@ impl AdbManager {
         }
 
         open_targets
+    }
+
+    /// Descobre e conecta TODOS os celulares Android disponíveis simultaneamente (USB + Varredura Wi-Fi na sub-rede local)
+    pub async fn discover_all_devices(state: &crate::state::AppState) -> Result<Vec<AdbDeviceInfo>, String> {
+        let _ = crate::process_utils::ensure_adb_installed().await?;
+
+        let saved_wifi = {
+            let cfg = state.adb_config.read().await;
+            cfg.wifi_address.clone()
+        };
+        let hint = if !saved_wifi.trim().is_empty() {
+            Some(saved_wifi.as_str())
+        } else {
+            None
+        };
+
+        // 1. Checa aparelhos USB já conectados e abre porta 5555 em cada um
+        if let Ok(existing) = Self::query_adb_devices().await {
+            for dev in existing.iter().filter(|d| d.is_connected && !d.serial.contains(':')) {
+                if let Some(ip) = Self::detect_phone_wifi_ip_via_usb(&dev.serial).await {
+                    let target = format!("{}:5555", ip);
+                    let _ = create_async_command("adb")
+                        .args(["-s", &dev.serial, "tcpip", "5555"])
+                        .output()
+                        .await;
+                    sleep(Duration::from_millis(250)).await;
+                    let _ = create_async_command("adb")
+                        .args(["connect", &target])
+                        .output()
+                        .await;
+                }
+            }
+        }
+
+        // 2. Conecta a todos os IPs configurados na lista de múltiplos celulares
+        let extra_ips: Vec<String> = {
+            let cfg = state.adb_config.read().await;
+            cfg.devices
+                .iter()
+                .filter_map(|d| {
+                    let w = d.wifi_address.trim();
+                    if !w.is_empty() {
+                        Some(if w.contains(':') { w.to_string() } else { format!("{}:5555", w) })
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for ip_target in extra_ips {
+            let _ = create_async_command("adb")
+                .args(["connect", &ip_target])
+                .output()
+                .await;
+        }
+
+        // 3. Varre a sub-rede local procurando quaisquer outros celulares com porta 5555 aberta
+        let lan_targets = Self::scan_lan_for_adb_port(hint).await;
+        for target in lan_targets {
+            let _ = create_async_command("adb")
+                .args(["connect", &target])
+                .output()
+                .await;
+        }
+
+        let mut all_devs = Self::query_adb_devices().await?;
+        let mut online_devs = Vec::new();
+        for dev in all_devs.iter_mut() {
+            if dev.is_connected {
+                Self::populate_battery_level(dev).await;
+                online_devs.push(dev.clone());
+            }
+        }
+
+        if let Some(first) = online_devs.first() {
+            *state.adb_active_serial.write().await = Some(first.serial.clone());
+        }
+
+        Ok(online_devs)
     }
 
     /// Procura e conecta automaticamente ao celular Android via USB ou varredura inteligente de Wi-Fi (sem precisar digitar o IP)
@@ -710,6 +793,8 @@ impl AdbManager {
             size_bytes,
             preview_url,
             remote_filename: Some(found_filename),
+            camera_id: Some("celular_adb".to_string()),
+            camera_name: Some("Celular Principal (ADB)".to_string()),
         })
     }
 
@@ -935,6 +1020,53 @@ impl AdbManager {
                                                 });
                                             }
                                         }
+
+                                        // Disparo simultâneo dos celulares ADB secundários cadastrados (Multi-ADB)
+                                        let extra_adb_devices = {
+                                            let cfg = state_c.adb_config.read().await;
+                                            cfg.devices.clone()
+                                        };
+                                        for extra_dev in extra_adb_devices {
+                                            if extra_dev.enabled && extra_dev.sync_shutter_on_trigger {
+                                                let s_path_extra = s_path.clone();
+                                                let app_extra = app_h.clone();
+                                                let primary_serial_clone = current_serial.clone();
+                                                tauri::async_runtime::spawn(async move {
+                                                    let target_serial = extra_dev
+                                                        .serial
+                                                        .as_deref()
+                                                        .filter(|s| !s.trim().is_empty())
+                                                        .or_else(|| {
+                                                            let w = extra_dev.wifi_address.trim();
+                                                            if !w.is_empty() { Some(w) } else { None }
+                                                        });
+                                                    // Evita disparar duas vezes no mesmo aparelho caso o usuário tenha cadastrado o mesmo serial
+                                                    if let (Some(ts), Some(ps)) = (target_serial, primary_serial_clone.as_deref()) {
+                                                        if ts == ps {
+                                                            return;
+                                                        }
+                                                    }
+                                                    if let Some(serial_str) = target_serial {
+                                                        let _ = Self::trigger_shutter(Some(serial_str)).await;
+                                                        sleep(Duration::from_millis(1400)).await;
+                                                        let dev_dir = s_path_extra.join(format!("fotos_{}", extra_dev.id));
+                                                        let _ = tokio::fs::create_dir_all(&dev_dir).await;
+                                                        if let Ok(mut evt) = Self::pull_latest_photo(
+                                                            &dev_dir,
+                                                            Some(&extra_dev.remote_path),
+                                                            current_idx,
+                                                            Some(serial_str),
+                                                        )
+                                                        .await
+                                                        {
+                                                            evt.camera_id = Some(extra_dev.id.clone());
+                                                            evt.camera_name = Some(extra_dev.name.clone());
+                                                            let _ = app_extra.emit("adb-new-photo", &evt);
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
                                     });
                                 }
                             }
@@ -997,6 +1129,8 @@ impl AdbManager {
                                                         size_bytes,
                                                         preview_url,
                                                         remote_filename: Some(filename.clone()),
+                                                        camera_id: Some("celular_adb".to_string()),
+                                                        camera_name: Some("Celular Principal (ADB)".to_string()),
                                                     };
 
                                                     let _ = app_handle.emit("adb-new-photo", &event);

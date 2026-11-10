@@ -37,6 +37,7 @@ import {
   Sparkles,
   ChevronRight,
   ShieldAlert,
+  Zap,
 } from 'lucide-react';
 import {
   CameraConfig,
@@ -47,6 +48,11 @@ import {
   AdbPhotoEvent,
   SessionPhotoItem,
   ProjectItem,
+  AdbConfig,
+  LayerZoomConfig,
+  ColorMatchConfig,
+  ColorMatchAnalysisResult,
+  LayerContourResult,
 } from '../types';
 import { TauriBridge } from '../services/tauriBridge';
 import { TimelapseMediaInspector } from './TimelapseMediaInspector';
@@ -54,6 +60,7 @@ import confetti from 'canvas-confetti';
 
 interface TimelapseStudioTabProps {
   cameras: CameraConfig[];
+  adbConfig?: AdbConfig;
   cloudConfig: CloudConfig;
   session: SessionMetadata | null;
   onOpenDocsModal: () => void;
@@ -65,6 +72,7 @@ interface TimelapseStudioTabProps {
 
 export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
   cameras,
+  adbConfig,
   cloudConfig,
   session,
   onOpenDocsModal,
@@ -128,6 +136,50 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
   const [trimStart, setTrimStart] = useState<number>(0);
   const [trimEnd, setTrimEnd] = useState<number>(0);
 
+  // 1. Zoom Dinâmico Acompanhando Camada a Camada (Combinação C: Contorno Auto + A: Enquadramento + B: Altura Camada 0.20mm)
+  const [layerZoom, setLayerZoom] = useState<LayerZoomConfig>(() => {
+    let savedLh = 0.2;
+    try {
+      const raw = localStorage.getItem('printpulse_layer_height_mm');
+      if (raw && !isNaN(parseFloat(raw)) && parseFloat(raw) > 0.01) {
+        savedLh = parseFloat(raw);
+      }
+    } catch {}
+    return {
+      enabled: false,
+      mode: 'hybrid_auto',
+      layerHeightMm: savedLh,
+      zoomFactor: 1.8,
+      centerXPercent: 50,
+      startYPercent: 78,
+      endYPercent: 28,
+      smoothingAlpha: 0.15,
+    };
+  });
+  const [isDetectingContour, setIsDetectingContour] = useState(false);
+  const [contourResult, setContourResult] = useState<LayerContourResult | null>(null);
+
+  // 2. Coloração Automática entre Câmeras (Combinação B: Histogram Matching CDF + C: Região de Interesse ROI da Mesa/Peça)
+  const [colorMatch, setColorMatch] = useState<ColorMatchConfig>({
+    enabled: false,
+    referenceCameraId: 'celular_adb',
+    strength: 85,
+    roiXPercent: 25,
+    roiYPercent: 25,
+    roiWidthPercent: 50,
+    roiHeightPercent: 55,
+  });
+  const [isAnalyzingColor, setIsAnalyzingColor] = useState(false);
+  const [colorMatchResult, setColorMatchResult] = useState<ColorMatchAnalysisResult | null>(null);
+
+  const handleUpdateLayerHeightMm = (val: number) => {
+    const clean = Math.max(0.04, Math.min(1.2, Number(val) || 0.2));
+    setLayerZoom((prev) => ({ ...prev, layerHeightMm: clean }));
+    try {
+      localStorage.setItem('printpulse_layer_height_mm', String(clean));
+    } catch {}
+  };
+
   // Configurações de Exportação
   const [layout, setLayout] = useState<CompositionLayout>('individual');
   const [fps, setFps] = useState<24 | 30 | 60>(30);
@@ -137,7 +189,7 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
   const [codec, setCodec] = useState<'libx264' | 'libx265'>('libx264');
   const [crf, setCrf] = useState<number>(20);
 
-  // Status de Renderização e Upload
+  // Status de Renderização, Prévia Rápida (Quick Preview) e Upload
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
   const [renderStats, setRenderStats] = useState<{
@@ -148,6 +200,11 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
   } | null>(null);
   const [renderCompleteMsg, setRenderCompleteMsg] = useState<string | null>(null);
   const [cloudUploadProgress, setCloudUploadProgress] = useState<number | null>(null);
+
+  // Estado da Prévia Rápida (Quick Preview 480p em baixa resolução)
+  const [isGeneratingPreview, setIsGeneratingPreview] = useState(false);
+  const [previewProgress, setPreviewProgress] = useState(0);
+  const [isCurrentVideoQuickPreview, setIsCurrentVideoQuickPreview] = useState(false);
 
   // Ouve o progresso real emitido pelo FFmpeg frame a frame
   useEffect(() => {
@@ -183,6 +240,7 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
   // Selecionar um vídeo renderizado específico da lista do projeto para reproduzir no player
   const handleSelectRenderedVideo = (vidRelativePath: string, customBasePath?: string) => {
     const baseProjPath = customBasePath || session?.sessionPath || activeProject?.path || '';
+    setIsCurrentVideoQuickPreview(vidRelativePath.startsWith('quick_preview_'));
     setRenderedVideoFilename(vidRelativePath);
     if (baseProjPath) {
       setRenderedVideoUrl(`${baseProjPath.replace(/[\\/]+$/, '')}/${vidRelativePath}`);
@@ -500,6 +558,8 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
         includeTelemetryInWatermark: false,
         trimStartSec: trimStart > 0 ? trimStart / fps : undefined,
         trimEndSec: trimEnd > 0 && trimEnd < totalFrames ? trimEnd / fps : undefined,
+        layerZoom,
+        colorMatch,
       },
     };
 
@@ -516,6 +576,7 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
       setRenderProgress(100);
 
       const fileName = generatedFileName.split(/[/\\]/).pop() || `timelapse_${targetSession.sessionId}_${resolution}.mp4`;
+      setIsCurrentVideoQuickPreview(false);
       setRenderedVideoFilename(fileName);
       setRenderCompleteMsg(fileName);
       setRenderedVideoUrl(generatedFileName);
@@ -549,9 +610,221 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
     }
   };
 
+  // Gerar Prévia Rápida (Quick Preview 480p em baixa resolução) direto na UI para revisão instantânea
+  const handleQuickPreview = async () => {
+    const targetSession: SessionMetadata = session || (activeProject
+      ? {
+          sessionId: activeProject.id,
+          startTime: activeProject.createdTime,
+          sessionPath: activeProject.path,
+          totalSnapshots: activeProject.totalPhotos,
+          isActive: activeProject.isActive,
+          camerasRecorded: activeProject.cameraFolders,
+          elapsedSeconds: 0,
+        }
+      : {
+          sessionId: 'sessao_preview',
+          startTime: new Date().toISOString(),
+          sessionPath: `${baseOutputDir}/sessao_preview`,
+          totalSnapshots: allPhotos.length,
+          isActive: false,
+          camerasRecorded: ['fotos_celular'],
+          elapsedSeconds: 0,
+        });
+
+    let photosForPreview = allPhotos;
+    if (photosForPreview.length === 0) {
+      // Se ainda não houver fotos na memória (ex: testando a UI no navegador), carrega os frames de demonstração automaticamente
+      const demoFrames: AdbPhotoEvent[] = [
+        {
+          filename: 'celular_frame_00001_sample.jpg',
+          localPath: '/fotos_celular/celular_frame_00001_sample.jpg',
+          timestamp: '14:20:05',
+          snapshotIndex: 1,
+          sizeBytes: 1024 * 380,
+          previewUrl: 'https://images.unsplash.com/photo-1581092160607-ee22621dd758?w=1200&auto=format&fit=crop&q=80',
+          cameraId: 'celular_adb',
+          cameraName: 'Celular Android (ADB)',
+        },
+        {
+          filename: 'bico_frame_00001_sample.jpg',
+          localPath: '/fotos_cam_bico/bico_frame_00001_sample.jpg',
+          timestamp: '14:20:05',
+          snapshotIndex: 1,
+          sizeBytes: 1024 * 410,
+          previewUrl: 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=1200&auto=format&fit=crop&q=80',
+          cameraId: 'cam_bico',
+          cameraName: 'Bico Extrusor (IMX258 USB)',
+        },
+        {
+          filename: 'frontal_frame_00001_sample.jpg',
+          localPath: '/fotos_cam_frontal/frontal_frame_00001_sample.jpg',
+          timestamp: '14:20:05',
+          snapshotIndex: 1,
+          sizeBytes: 1024 * 490,
+          previewUrl: 'https://images.unsplash.com/photo-1581092335397-9583fe92d232?w=1200&auto=format&fit=crop&q=80',
+          cameraId: 'cam_frontal',
+          cameraName: 'Câmera Frontal RTSP (Tapo C113)',
+        },
+        {
+          filename: 'celular_frame_00002_sample.jpg',
+          localPath: '/fotos_celular/celular_frame_00002_sample.jpg',
+          timestamp: '14:20:45',
+          snapshotIndex: 2,
+          sizeBytes: 1024 * 385,
+          previewUrl: 'https://images.unsplash.com/photo-1581092162384-8987c1d64718?w=1200&auto=format&fit=crop&q=80',
+          cameraId: 'celular_adb',
+          cameraName: 'Celular Android (ADB)',
+        },
+        {
+          filename: 'bico_frame_00002_sample.jpg',
+          localPath: '/fotos_cam_bico/bico_frame_00002_sample.jpg',
+          timestamp: '14:20:45',
+          snapshotIndex: 2,
+          sizeBytes: 1024 * 415,
+          previewUrl: 'https://images.unsplash.com/photo-1581092580497-e0d23cbdf1dc?w=1200&auto=format&fit=crop&q=80',
+          cameraId: 'cam_bico',
+          cameraName: 'Bico Extrusor (IMX258 USB)',
+        },
+      ];
+      setLoadedSessionPhotos(demoFrames);
+      setTrimEnd(demoFrames.length);
+      photosForPreview = demoFrames;
+    }
+
+    setIsGeneratingPreview(true);
+    setPreviewProgress(2);
+
+    const previewSettings: ExportSettings = {
+      layout,
+      fps,
+      durationMode,
+      targetDurationSeconds: targetDurationSec,
+      resolution: '480p',
+      codec: 'libx264',
+      crf: 28,
+      outputFormat: 'mp4',
+      filters: {
+        brightness,
+        contrast,
+        saturation,
+        sharpen,
+        watermarkText,
+        watermarkPosition: watermarkPos,
+        watermarkOpacity,
+        includeTelemetryInWatermark: false,
+        trimStartSec: trimStart > 0 ? trimStart / fps : undefined,
+        trimEndSec: trimEnd > 0 && trimEnd < totalFrames ? trimEnd / fps : undefined,
+        layerZoom,
+        colorMatch,
+      },
+    };
+
+    const foldersToRender = getSelectedCameraFolders();
+
+    try {
+      const res = await bridge.generateQuickPreview(
+        previewSettings,
+        targetSession,
+        photosForPreview,
+        foldersToRender,
+        (pct) => setPreviewProgress(pct)
+      );
+      setPreviewProgress(100);
+      setIsCurrentVideoQuickPreview(true);
+      setRenderedVideoFilename(res.filename);
+      setRenderedVideoUrl(res.videoUrl);
+    } catch (err: any) {
+      alert(`Falha ao gerar prévia rápida: ${err?.message || err}`);
+    } finally {
+      setIsGeneratingPreview(false);
+    }
+  };
+
+  // Acionar Detecção Automática de Contorno (Modo C) + Altura da Camada (Modo B)
+  const handleDetectLayerContour = async () => {
+    setIsDetectingContour(true);
+    try {
+      const targetPath = session?.sessionPath || activeProject?.path || `${baseOutputDir}/sessao_atual`;
+      const folders = getSelectedCameraFolders();
+      const primaryFolder = folders[0] || 'fotos_celular';
+      const res = await bridge.detectLayerContour(
+        targetPath,
+        primaryFolder,
+        layerZoom.layerHeightMm,
+        phoneFrameCount || allPhotos.length || 120
+      );
+      setContourResult(res);
+      setLayerZoom((prev) => ({
+        ...prev,
+        enabled: true,
+        centerXPercent: res.centerXPercent,
+        startYPercent: res.startYPercent,
+        endYPercent: res.endYPercent,
+      }));
+    } catch (err: any) {
+      alert(`Erro ao detectar contorno da peça: ${err?.message || err}`);
+    } finally {
+      setIsDetectingContour(false);
+    }
+  };
+
+  // Acionar Equalização Automática de Cor por Histograma (Modo B) na Região da Mesa/Peça ROI (Modo C)
+  const handleAnalyzeColorMatch = async () => {
+    setIsAnalyzingColor(true);
+    try {
+      const targetPath = session?.sessionPath || activeProject?.path || `${baseOutputDir}/sessao_atual`;
+      const folders = getSelectedCameraFolders();
+      const targetCam =
+        folders.find((f) => f !== 'fotos_celular' && f !== `fotos_${colorMatch.referenceCameraId}`) ||
+        (rightTransmission && rightTransmission !== colorMatch.referenceCameraId ? rightTransmission : null) ||
+        (cameras[0]?.id ? `fotos_${cameras[0].id}` : 'fotos_cam_secundaria');
+
+      const res = await bridge.analyzeColorMatchRoi(
+        targetPath,
+        colorMatch.referenceCameraId,
+        targetCam,
+        colorMatch.roiXPercent,
+        colorMatch.roiYPercent,
+        colorMatch.roiWidthPercent,
+        colorMatch.roiHeightPercent,
+        colorMatch.strength
+      );
+      setColorMatchResult(res);
+      setColorMatch((prev) => ({
+        ...prev,
+        enabled: true,
+        computedCurvesFilter: res.curvesFilter,
+      }));
+    } catch (err: any) {
+      alert(`Erro ao analisar coloração ROI: ${err?.message || err}`);
+    } finally {
+      setIsAnalyzingColor(false);
+    }
+  };
+
   const sessionIdName = session ? session.sessionId : activeProject ? activeProject.id : 'sessao_YYYY-MM-DD';
+  const zoomCropCmdPreview = layerZoom.enabled
+    ? (() => {
+        const z = layerZoom.zoomFactor;
+        const hw = 0.5 / z;
+        const cx = Math.max(hw, Math.min(1 - hw, layerZoom.centerXPercent / 100));
+        const sy = Math.max(hw, Math.min(1 - hw, layerZoom.startYPercent / 100));
+        const ey = Math.max(hw, Math.min(1 - hw, layerZoom.endYPercent / 100));
+        const x0 = (cx - hw).toFixed(4);
+        const y0 = (sy - hw).toFixed(4);
+        const dy = (ey - sy).toFixed(4);
+        const maxN = Math.max(1, (phoneFrameCount || allPhotos.length || 120) - 1);
+        return `crop=iw/${z.toFixed(2)}:ih/${z.toFixed(2)}:iw*${x0}:ih*(${y0}${Number(dy) >= 0 ? '+' : ''}${dy}*n/${maxN}),`;
+      })()
+    : '';
+  const colorMatchCmdPreview =
+    colorMatch.enabled && (colorMatch.computedCurvesFilter || colorMatchResult?.curvesFilter)
+      ? `,${colorMatch.computedCurvesFilter || colorMatchResult?.curvesFilter}`
+      : '';
+
   const generatedFfmpegCommand = `ffmpeg -y -threads 2 -f image2pipe -framerate ${fps} -i pipe:0 \\
-  -vf "scale=${resolution === '4k' ? '3840:2160' : resolution === '2k' ? '2560:1440' : '1920:1080'}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p,pad=${resolution === '4k' ? '3840:2160' : resolution === '2k' ? '2560:1440' : '1920:1080'}:(ow-iw)/2:(oh-ih)/2,setsar=1,eq=brightness=${(brightness / 100).toFixed(2)}:contrast=${(contrast / 100).toFixed(2)}:saturation=${(saturation / 100).toFixed(2)}${sharpen ? ',unsharp=5:5:0.8:5:5:0.0' : ''}" \\
+  -vf "${zoomCropCmdPreview}scale=${resolution === '4k' ? '3840:2160' : resolution === '2k' ? '2560:1440' : '1920:1080'}:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p,pad=${resolution === '4k' ? '3840:2160' : resolution === '2k' ? '2560:1440' : '1920:1080'}:(ow-iw)/2:(oh-ih)/2,setsar=1,eq=brightness=${(brightness / 100).toFixed(2)}:contrast=${(contrast / 100).toFixed(2)}:saturation=${(saturation / 100).toFixed(2)}${sharpen ? ',unsharp=5:5:0.8:5:5:0.0' : ''}${colorMatchCmdPreview}" \\
   -r ${fps} -c:v ${codec} -preset veryfast -crf ${crf} -x264-params "threads=4:lookahead_threads=1:rc_lookahead=6:sync_lookahead=0:bframes=0" -pix_fmt yuv420p -movflags +faststart "timelapse_${sessionIdName}_${resolution}.mp4"`;
 
   // Carrega conjunto de fotos de demonstração para teste rápido do estúdio
@@ -757,14 +1030,50 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
           </div>
         )}
 
-        {/* Resumo de Metadados do Projeto Selecionado */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-800/80 text-xs">
+        {/* Resumo de Metadados do Projeto Selecionado + Altura da Camada (Padrão 0.20mm) */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-3 border-t border-slate-800/80 text-xs">
           <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800/80">
-            <span className="text-slate-400 text-[11px] block">Total de Fotos</span>
+            <span className="text-slate-400 text-[11px] block">Total de Fotos / Camadas</span>
             <div className="flex items-center gap-1.5 mt-0.5">
               <Camera className="w-3.5 h-3.5 text-cyan-400" />
               <strong className="text-white text-sm font-mono">{allPhotos.length}</strong>
               <span className="text-[10px] text-slate-500">frames</span>
+            </div>
+          </div>
+
+          <div className="bg-slate-950/90 p-2.5 rounded-xl border border-emerald-800/60">
+            <div className="flex items-center justify-between">
+              <span className="text-emerald-300 text-[11px] font-bold flex items-center gap-1">
+                <Layers className="w-3 h-3 text-emerald-400" />
+                Altura da Camada
+              </span>
+              <span className="text-[10px] font-mono text-emerald-400 font-bold">
+                Peça ≈ {(((phoneFrameCount || allPhotos.length) * layerZoom.layerHeightMm) || 0).toFixed(1)}mm
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 mt-1">
+              <input
+                type="number"
+                step="0.04"
+                min="0.04"
+                max="1.00"
+                value={layerZoom.layerHeightMm}
+                onChange={(e) => handleUpdateLayerHeightMm( parseFloat(e.target.value) )}
+                className="w-20 bg-slate-900 border border-emerald-700/70 rounded-lg px-2 py-0.5 text-xs font-mono font-bold text-emerald-300 focus:border-emerald-400 focus:outline-none"
+                title="Altura de camada usada no fatiador (Padrão: 0.20mm). Como cada foto é disparada pela impressora na troca de camada, isso calcula a altura física exata da peça!"
+              />
+              <span className="text-[10px] text-slate-400 font-mono">mm/foto</span>
+              <button
+                type="button"
+                onClick={() => handleUpdateLayerHeightMm(0.20)}
+                className={`ml-auto px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                  Math.abs(layerZoom.layerHeightMm - 0.2) < 0.005
+                    ? 'bg-emerald-600 text-slate-950 border-emerald-500 font-bold'
+                    : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-white'
+                }`}
+              >
+                0.20mm
+              </button>
             </div>
           </div>
 
@@ -784,7 +1093,7 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
             <div className="flex items-center gap-1.5 mt-0.5">
               <Radio className="w-3.5 h-3.5 text-amber-400" />
               <strong className="text-white text-sm font-mono">
-                {cameras.filter(c => c.enabled).length + 1}
+                {cameras.filter((c) => c.enabled).length + 1 + (adbConfig?.devices?.filter((d) => d.enabled).length || 0)}
               </strong>
               <span className="text-[10px] text-slate-500">transmissões</span>
             </div>
@@ -797,7 +1106,7 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
               <strong className="text-white text-sm font-mono">
                 {activeProject?.sizeBytes
                   ? `${(activeProject.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
-                  : `${((allPhotos.length * 0.45) + (session?.camerasRecorded?.length || 1) * 85).toFixed(0)} MB`}
+                  : `${(allPhotos.length * 0.45 + (session?.camerasRecorded?.length || 1) * 85).toFixed(0)} MB`}
               </strong>
             </div>
           </div>
@@ -822,8 +1131,14 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
           watermarkText,
           watermarkPos,
           watermarkOpacity,
+          layerZoom,
+          colorMatch,
         }}
         onRepairRequested={handleRenderTimelapse}
+        isQuickPreview={isCurrentVideoQuickPreview}
+        isGeneratingQuickPreview={isGeneratingPreview}
+        quickPreviewProgress={previewProgress}
+        onQuickPreviewRequested={handleQuickPreview}
       />
 
       {/* ======================================================== */}
@@ -939,6 +1254,348 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
               </div>
             </div>
           </div>
+
+          {/* ========================================================================= */}
+          {/* NOVO 1: ZOOM DINÂMICO CAMADA A CAMADA (C: Contorno + A: Enquadramento + B: 0.20mm) */}
+          {/* ========================================================================= */}
+          <div className="pt-3 border-t border-slate-800 space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-2 cursor-pointer font-bold text-emerald-300">
+                <input
+                  type="checkbox"
+                  checked={layerZoom.enabled}
+                  onChange={(e) => setLayerZoom((prev) => ({ ...prev, enabled: e.target.checked }))}
+                  className="rounded border-slate-700 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
+                />
+                <Maximize className="w-4 h-4 text-emerald-400" />
+                <span>🔍 Zoom Dinâmico Subindo Camada a Camada (C + A + B)</span>
+              </label>
+              <button
+                type="button"
+                onClick={handleDetectLayerContour}
+                disabled={isDetectingContour}
+                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-slate-950 font-bold text-[11px] flex items-center gap-1 transition-all shadow-sm"
+                title="Analisa a 1ª e a última foto para encontrar o contorno da peça (Modo C) junto com a altura de camada (Modo B)"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>{isDetectingContour ? 'Detectando...' : '🎯 Auto-Detectar Contorno'}</span>
+              </button>
+            </div>
+
+            <p className="text-[11px] text-slate-400">
+              Corta e dá zoom na área da impressão acompanhando a subida de cada camada (como se a câmera subisse junto com a peça). Combina <strong>Detecção de Contorno (C)</strong>, <strong>Enquadramento (A)</strong> e <strong>Altura da Camada em mm (B)</strong>.
+            </p>
+
+            <div className="bg-slate-950/90 border border-emerald-900/50 rounded-xl p-3 space-y-3">
+              {/* Linha da Altura da Camada (B) + Modo */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[11px] text-slate-300 font-semibold block mb-1">
+                    Altura da Camada (Modo B — Padrão 0,20mm)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      step="0.04"
+                      min="0.04"
+                      max="1.00"
+                      value={layerZoom.layerHeightMm}
+                      onChange={(e) => handleUpdateLayerHeightMm(parseFloat(e.target.value))}
+                      className="w-20 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold text-emerald-300 focus:border-emerald-400 focus:outline-none"
+                    />
+                    <div className="flex gap-1">
+                      {[0.12, 0.16, 0.2, 0.28].map((lh) => (
+                        <button
+                          key={lh}
+                          type="button"
+                          onClick={() => handleUpdateLayerHeightMm(lh)}
+                          className={`px-1.5 py-1 rounded text-[10px] font-mono border ${
+                            Math.abs(layerZoom.layerHeightMm - lh) < 0.005
+                              ? 'bg-emerald-950 border-emerald-500 text-emerald-300 font-bold'
+                              : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {lh.toFixed(2)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-[11px] text-slate-300 font-semibold block mb-1">
+                    Modo de Rastreamento de Subida
+                  </label>
+                  <select
+                    value={layerZoom.mode}
+                    onChange={(e) =>
+                      setLayerZoom((prev) => ({
+                        ...prev,
+                        mode: e.target.value as 'hybrid_auto' | 'manual_framing',
+                      }))
+                    }
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                  >
+                    <option value="hybrid_auto">Híbrido Auto (Contorno C + Camada B + Enquadramento A)</option>
+                    <option value="manual_framing">Enquadramento Manual Guiado por Camada (A + B)</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Sliders de Enquadramento (Modo A) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                    <span>Zoom do Recorte (Enquadramento A)</span>
+                    <span className="font-mono text-emerald-400 font-bold">{layerZoom.zoomFactor.toFixed(1)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1.1}
+                    max={3.2}
+                    step={0.1}
+                    value={layerZoom.zoomFactor}
+                    onChange={(e) =>
+                      setLayerZoom((prev) => ({ ...prev, enabled: true, zoomFactor: parseFloat(e.target.value) }))
+                    }
+                    className="w-full accent-emerald-400 h-1.5 bg-slate-900 rounded-lg cursor-pointer"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                    <span>Centro Horizontal na Mesa (Eixo X)</span>
+                    <span className="font-mono text-emerald-400 font-bold">{layerZoom.centerXPercent.toFixed(0)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={20}
+                    max={80}
+                    step={1}
+                    value={layerZoom.centerXPercent}
+                    onChange={(e) =>
+                      setLayerZoom((prev) => ({ ...prev, enabled: true, centerXPercent: Number(e.target.value) }))
+                    }
+                    className="w-full accent-emerald-400 h-1.5 bg-slate-900 rounded-lg cursor-pointer"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                    <span>Início na Base da Mesa (Camada #1 Y)</span>
+                    <span className="font-mono text-emerald-400 font-bold">{layerZoom.startYPercent.toFixed(0)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={45}
+                    max={88}
+                    step={1}
+                    value={layerZoom.startYPercent}
+                    onChange={(e) =>
+                      setLayerZoom((prev) => ({ ...prev, enabled: true, startYPercent: Number(e.target.value) }))
+                    }
+                    className="w-full accent-emerald-400 h-1.5 bg-slate-900 rounded-lg cursor-pointer"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                    <span>Fim no Topo da Peça (Camada Final Y)</span>
+                    <span className="font-mono text-cyan-400 font-bold">{layerZoom.endYPercent.toFixed(0)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={15}
+                    max={75}
+                    step={1}
+                    value={layerZoom.endYPercent}
+                    onChange={(e) =>
+                      setLayerZoom((prev) => ({ ...prev, enabled: true, endYPercent: Number(e.target.value) }))
+                    }
+                    className="w-full accent-cyan-400 h-1.5 bg-slate-900 rounded-lg cursor-pointer"
+                  />
+                </div>
+              </div>
+
+              {/* Visor Gráfico de Enquadramento Início (Base) -> Fim (Topo) */}
+              <div className="relative h-28 w-full rounded-xl bg-slate-900 border border-slate-800 overflow-hidden flex items-center justify-center">
+                {allPhotos[allPhotos.length - 1]?.previewUrl && (
+                  <img
+                    src={allPhotos[allPhotos.length - 1].previewUrl}
+                    alt="Mapa de Enquadramento"
+                    className="w-full h-full object-cover opacity-35"
+                  />
+                )}
+                {(() => {
+                  const boxW = Math.min(85, Math.max(24, 100 / layerZoom.zoomFactor));
+                  const boxH = Math.min(80, Math.max(24, 100 / layerZoom.zoomFactor));
+                  const leftPct = Math.max(2, Math.min(98 - boxW, layerZoom.centerXPercent - boxW / 2));
+                  const topStartPct = Math.max(2, Math.min(98 - boxH, layerZoom.startYPercent - boxH / 2));
+                  const topEndPct = Math.max(2, Math.min(98 - boxH, layerZoom.endYPercent - boxH / 2));
+                  const totalH = (((phoneFrameCount || allPhotos.length || 120) * layerZoom.layerHeightMm) || 0).toFixed(1);
+                  return (
+                    <>
+                      {/* Caixa Base Camada 1 */}
+                      <div
+                        className="absolute border-2 border-dashed border-emerald-400/90 bg-emerald-500/10 rounded pointer-events-none flex items-end justify-between px-1.5 py-0.5 text-[9px] font-mono text-emerald-300"
+                        style={{
+                          left: `${leftPct}%`,
+                          top: `${topStartPct}%`,
+                          width: `${boxW}%`,
+                          height: `${boxH}%`,
+                        }}
+                      >
+                        <span>Camada #1 (Base 0.20mm)</span>
+                      </div>
+                      {/* Caixa Topo Camada Final */}
+                      <div
+                        className="absolute border-2 border-cyan-400 bg-cyan-500/15 rounded pointer-events-none flex items-start justify-between px-1.5 py-0.5 text-[9px] font-mono text-cyan-200 shadow"
+                        style={{
+                          left: `${leftPct}%`,
+                          top: `${topEndPct}%`,
+                          width: `${boxW}%`,
+                          height: `${boxH}%`,
+                        }}
+                      >
+                        <span>Topo Final (Z ≈ {totalH}mm)</span>
+                        <span>↑ {layerZoom.zoomFactor.toFixed(1)}x</span>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+
+              {contourResult && (
+                <div className="text-[11px] font-mono text-emerald-300 bg-emerald-950/50 border border-emerald-800/70 rounded-lg px-2.5 py-1.5">
+                  ✓ {contourResult.summary}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* ========================================================================= */}
+          {/* NOVO 2: COLORAÇÃO AUTOMÁTICA MULTICÂMERA (B: Histograma CDF + C: ROI Mesa) */}
+          {/* ========================================================================= */}
+          <div className="pt-3 border-t border-slate-800 space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-2 cursor-pointer font-bold text-purple-300">
+                <input
+                  type="checkbox"
+                  checked={colorMatch.enabled}
+                  onChange={(e) => setColorMatch((prev) => ({ ...prev, enabled: e.target.checked }))}
+                  className="rounded border-slate-700 bg-slate-950 text-purple-500 focus:ring-purple-500"
+                />
+                <Palette className="w-4 h-4 text-purple-400" />
+                <span>🎨 Coloração Automática entre Câmeras (Histograma B + ROI C)</span>
+              </label>
+              <button
+                type="button"
+                onClick={handleAnalyzeColorMatch}
+                disabled={isAnalyzingColor}
+                className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-bold text-[11px] flex items-center gap-1 transition-all shadow-sm"
+                title="Analisa a área da mesa/peça (ROI C) na câmera principal e iguala o histograma RGB (Modo B) das demais câmeras"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>{isAnalyzingColor ? 'Analisando...' : '🎨 Igualar Cores Agora'}</span>
+              </button>
+            </div>
+
+            <p className="text-[11px] text-slate-400">
+              Usa sua <strong>Câmera Principal</strong> como referência, analisa apenas a <strong>Região da Mesa/Peça (Modo C — ROI)</strong> para ignorar fundos diferentes e aplica <strong>Equalização Cruzada de Histograma RGB (Modo B)</strong> nas outras câmeras.
+            </p>
+
+            <div className="bg-slate-950/90 border border-purple-900/50 rounded-xl p-3 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[11px] text-slate-300 font-semibold block mb-1">
+                    Câmera Principal de Referência
+                  </label>
+                  <select
+                    value={colorMatch.referenceCameraId}
+                    onChange={(e) =>
+                      setColorMatch((prev) => ({ ...prev, referenceCameraId: e.target.value }))
+                    }
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                  >
+                    <option value="celular_adb">📱 Celular Principal (fotos_celular)</option>
+                    {(adbConfig?.devices || []).map((dev) => (
+                      <option key={dev.id} value={dev.id}>
+                        📱 {dev.name} (fotos_{dev.id})
+                      </option>
+                    ))}
+                    {cameras.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        📹 {c.name} (fotos_{c.id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-300 mb-1">
+                    <span>Intensidade da Coloração (Blend)</span>
+                    <span className="font-mono text-purple-400 font-bold">{colorMatch.strength}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={20}
+                    max={100}
+                    step={5}
+                    value={colorMatch.strength}
+                    onChange={(e) =>
+                      setColorMatch((prev) => ({ ...prev, enabled: true, strength: Number(e.target.value) }))
+                    }
+                    className="w-full accent-purple-400 h-1.5 bg-slate-900 rounded-lg cursor-pointer mt-1.5"
+                  />
+                </div>
+              </div>
+
+              {/* Presets de ROI da Mesa/Peça (Modo C) */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <span className="text-[11px] text-slate-300 font-semibold">
+                  Área Amostrada da Mesa/Peça (ROI C):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: 'Mesa Central (50%×55%)', x: 25, y: 25, w: 50, h: 55 },
+                    { label: 'Foco na Peça (36%×44%)', x: 32, y: 30, w: 36, h: 44 },
+                    { label: 'Área Ampla (70%×70%)', x: 15, y: 15, w: 70, h: 70 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() =>
+                        setColorMatch((prev) => ({
+                          ...prev,
+                          enabled: true,
+                          roiXPercent: preset.x,
+                          roiYPercent: preset.y,
+                          roiWidthPercent: preset.w,
+                          roiHeightPercent: preset.h,
+                        }))
+                      }
+                      className={`px-2 py-1 rounded text-[10px] font-mono border ${
+                        colorMatch.roiWidthPercent === preset.w && colorMatch.roiXPercent === preset.x
+                          ? 'bg-purple-950 border-purple-500 text-purple-200 font-bold'
+                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {colorMatchResult && (
+                <div className="bg-purple-950/40 border border-purple-800/70 rounded-lg p-2.5 space-y-1 text-[11px] font-mono">
+                  <div className="text-purple-200 font-bold">✓ {colorMatchResult.summary}</div>
+                  <div className="text-[10px] text-slate-400 truncate">
+                    Filtro FFmpeg: <span className="text-purple-300">{colorMatchResult.curvesFilter}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* MÓDULO DE RENDERIZAÇÃO E EXPORTAÇÃO FFmpeg */}
@@ -1029,8 +1686,18 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
                   >
                     <optgroup label="📸 Timelapses de Fotos Sincronizadas">
                       <option value="celular_adb">
-                        📱 Celular Android (fotos_celular) — {phoneFrameCount} fotos
+                        📱 Celular Principal (fotos_celular) — {phoneFrameCount} fotos
                       </option>
+                      {(adbConfig?.devices || []).map((dev) => {
+                        const cnt = allPhotos.filter(
+                          (p: any) => p.cameraId === dev.id || p.filename?.includes(dev.id)
+                        ).length;
+                        return (
+                          <option key={dev.id} value={dev.id}>
+                            📱 {dev.name} (fotos_{dev.id}) — {cnt} fotos
+                          </option>
+                        );
+                      })}
                       {cameras.map((c) => {
                         const cnt = allPhotos.filter(
                           (p: any) => p.cameraId === c.id || p.filename?.includes(c.id)
@@ -1045,7 +1712,8 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
                         ?.filter(
                           (f) =>
                             f !== 'fotos_celular' &&
-                            !cameras.some((c) => `fotos_${c.id}` === f)
+                            !cameras.some((c) => `fotos_${c.id}` === f) &&
+                            !(adbConfig?.devices || []).some((d) => `fotos_${d.id}` === f)
                         )
                         .map((folder) => (
                           <option key={folder} value={folder}>
@@ -1082,7 +1750,17 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
                       onChange={(e) => setLeftTransmission(e.target.value)}
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-white font-mono text-xs"
                     >
-                      <option value="celular_adb">📱 Celular Android ({phoneFrameCount} fotos)</option>
+                      <option value="celular_adb">📱 Celular Principal ({phoneFrameCount} fotos)</option>
+                      {(adbConfig?.devices || []).map((dev) => {
+                        const cnt = allPhotos.filter(
+                          (p: any) => p.cameraId === dev.id || p.filename?.includes(dev.id)
+                        ).length;
+                        return (
+                          <option key={dev.id} value={dev.id}>
+                            📱 {dev.name} ({cnt} fotos)
+                          </option>
+                        );
+                      })}
                       {cameras.map((c) => {
                         const cnt = allPhotos.filter(
                           (p: any) => p.cameraId === c.id || p.filename?.includes(c.id)
@@ -1097,7 +1775,8 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
                         ?.filter(
                           (f) =>
                             f !== 'fotos_celular' &&
-                            !cameras.some((c) => `fotos_${c.id}` === f)
+                            !cameras.some((c) => `fotos_${c.id}` === f) &&
+                            !(adbConfig?.devices || []).some((d) => `fotos_${d.id}` === f)
                         )
                         .map((folder) => (
                           <option key={folder} value={folder}>
@@ -1116,6 +1795,16 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
                       onChange={(e) => setRightTransmission(e.target.value)}
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-white font-mono text-xs"
                     >
+                      {(adbConfig?.devices || []).map((dev) => {
+                        const cnt = allPhotos.filter(
+                          (p: any) => p.cameraId === dev.id || p.filename?.includes(dev.id)
+                        ).length;
+                        return (
+                          <option key={dev.id} value={dev.id}>
+                            📱 {dev.name} ({cnt} fotos)
+                          </option>
+                        );
+                      })}
                       {cameras.map((c) => {
                         const cnt = allPhotos.filter(
                           (p: any) => p.cameraId === c.id || p.filename?.includes(c.id)
@@ -1126,12 +1815,13 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
                           </option>
                         );
                       })}
-                      <option value="celular_adb">📱 Celular Android ({phoneFrameCount} fotos)</option>
+                      <option value="celular_adb">📱 Celular Principal ({phoneFrameCount} fotos)</option>
                       {activeProject?.cameraFolders
                         ?.filter(
                           (f) =>
                             f !== 'fotos_celular' &&
-                            !cameras.some((c) => `fotos_${c.id}` === f)
+                            !cameras.some((c) => `fotos_${c.id}` === f) &&
+                            !(adbConfig?.devices || []).some((d) => `fotos_${d.id}` === f)
                         )
                         .map((folder) => (
                           <option key={folder} value={folder}>
@@ -1258,30 +1948,45 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
           </div>
 
           <div className="space-y-3">
-            <button
-              onClick={handleRenderTimelapse}
-              disabled={isRendering}
-              className={`w-full py-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition-all shadow-lg ${
-                isRendering
-                  ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                  : 'bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 shadow-emerald-500/20 active:scale-98'
-              }`}
-            >
-              <Download className="w-4 h-4 fill-current" />
-              <span>
-                {isRendering
-                  ? `Renderizando (${renderProgress}%)...`
-                  : `RENDERIZAR (${
-                      layout === 'individual'
-                        ? 'VÍDEO ÚNICO'
-                        : layout === 'split_screen'
-                        ? 'GRID LADO A LADO'
-                        : layout === 'pip'
-                        ? 'MODO PIP'
-                        : 'GRID MOSAICO 2x2'
-                    })`}
-              </span>
-            </button>
+            {/* Botões de Ação: Prévia Rápida (480p) + Renderizar Final (1080p/2K/4K) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={handleQuickPreview}
+                disabled={isGeneratingPreview || isRendering}
+                className={`w-full py-3 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition-all border ${
+                  isGeneratingPreview || isRendering
+                    ? 'bg-slate-900 border-slate-800 text-slate-500 cursor-not-allowed'
+                    : 'bg-amber-950/70 hover:bg-amber-900/80 border-amber-600/80 text-amber-300 shadow-md shadow-amber-950/30 active:scale-98'
+                }`}
+                title="Gera uma prévia rápida em 480p da sessão atual para revisão imediata no player acima"
+              >
+                <Zap className={`w-4 h-4 fill-current text-amber-400 ${isGeneratingPreview ? 'animate-bounce' : ''}`} />
+                <span>
+                  {isGeneratingPreview
+                    ? `Gerando Prévia (${previewProgress}%)...`
+                    : '⚡ PRÉVIA RÁPIDA (480p)'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleRenderTimelapse}
+                disabled={isRendering || isGeneratingPreview}
+                className={`w-full py-3 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition-all shadow-lg ${
+                  isRendering || isGeneratingPreview
+                    ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                    : 'bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 shadow-emerald-500/20 active:scale-98'
+                }`}
+              >
+                <Download className="w-4 h-4 fill-current" />
+                <span>
+                  {isRendering
+                    ? `Renderizando (${renderProgress}%)...`
+                    : `RENDERIZAR FINAL (${resolution.toUpperCase()})`}
+                </span>
+              </button>
+            </div>
 
             {isRendering && (
               <div className="space-y-1.5 bg-slate-950/80 p-3 rounded-xl border border-slate-800">

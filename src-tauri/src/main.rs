@@ -107,6 +107,7 @@ fn main() {
             commands::test_rtsp_camera,
             commands::ensure_adb_ready,
             commands::auto_discover_adb,
+            commands::discover_all_adb_devices,
             commands::test_adb_connection,
             commands::start_session,
             commands::stop_session,
@@ -139,6 +140,8 @@ fn main() {
             commands::get_notification_history,
             commands::clear_notification_history,
             commands::trigger_desktop_notification,
+            commands::detect_layer_contour,
+            commands::analyze_color_match_roi,
         ])
         // Hook de segurança de Ciclo de Vida: encerra todos os processos filhos (FFmpeg/ADB) e fecha o processo principal ao fechar a janela
         .on_window_event(move |_window, event| {

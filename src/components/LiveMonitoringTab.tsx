@@ -132,7 +132,15 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
         }
       } else if (photo.cameraId && photo.cameraId !== 'celular_adb' && photo.cameraId !== 'celular') {
         const cId = photo.cameraId;
-        setCameraPhotos((prev) => ({ ...prev, [cId]: photo }));
+        if (photo.previewUrl) {
+          setCameraPhotos((prev) => ({ ...prev, [cId]: photo }));
+        } else if (photo.localPath) {
+          bridge.getPhotoDataUrl(photo.localPath).then((dataUrl) => {
+            setCameraPhotos((prev) => ({ ...prev, [cId]: { ...photo, previewUrl: dataUrl || undefined } }));
+          });
+        } else {
+          setCameraPhotos((prev) => ({ ...prev, [cId]: photo }));
+        }
         setCameraFlashes((prev) => ({ ...prev, [cId]: true }));
         setCameraPipExpanded((prev) => ({ ...prev, [cId]: true }));
         setTimeout(() => {
@@ -537,6 +545,75 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
             </div>
           </div>
         </div>
+
+        {/* QUADRANTES DEDICADOS PARA CELULARES EXTRAS VIA ADB */}
+        {(adbConfig.devices || [])
+          .filter((dev) => dev.enabled)
+          .map((dev) => {
+            const devPhoto = cameraPhotos[dev.id];
+            const devFlash = cameraFlashes[dev.id];
+            const targetSerial = dev.connectionMode === 'wifi' ? dev.wifiAddress || dev.serial : dev.serial;
+            return (
+              <div
+                key={dev.id}
+                className={`relative rounded-2xl overflow-hidden border bg-black shadow-lg flex flex-col group transition-all duration-300 ${
+                  devFlash ? 'ring-4 ring-emerald-400 scale-[1.01]' : 'border-emerald-800/50 hover:border-emerald-600'
+                }`}
+              >
+                <div className="absolute top-0 left-0 right-0 z-20 bg-gradient-to-b from-black/90 via-black/40 to-transparent p-3 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <div className="p-1.5 rounded-lg bg-emerald-600 text-slate-950 font-bold">
+                      <Smartphone className="w-3.5 h-3.5" />
+                    </div>
+                    <div>
+                      <span className="font-bold text-xs text-white drop-shadow">{dev.name}</span>
+                      <span className="block text-[10px] text-emerald-400 font-mono">
+                        ADB MULTI-CELULAR ({targetSerial || dev.connectionMode.toUpperCase()})
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={async () => {
+                        try {
+                          await bridge.testAdbPhotoCapture(dev.remotePath, targetSerial, dev.id, dev.name);
+                        } catch (e: any) {
+                          alert(`Erro ao acionar ${dev.name}: ${e.message || e}`);
+                        }
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-lg flex items-center gap-1 transition-all shadow-sm"
+                    >
+                      <Camera className="w-3 h-3" />
+                      <span>📸 Disparar</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="relative aspect-video w-full bg-slate-950 flex items-center justify-center overflow-hidden">
+                  {devPhoto?.previewUrl ? (
+                    <img src={devPhoto.previewUrl} alt={dev.name} className="w-full h-full object-contain" />
+                  ) : (
+                    <div className="text-center p-6 text-slate-500 space-y-2">
+                      <Smartphone className="w-9 h-9 mx-auto text-slate-700" />
+                      <p className="text-xs text-slate-300 font-medium">{dev.name} pronto para disparo sincronizado</p>
+                      <p className="text-[11px] text-slate-400 max-w-xs mx-auto">
+                        Dispara automaticamente junto com o celular principal a cada camada!
+                      </p>
+                    </div>
+                  )}
+                  {devFlash && <div className="absolute inset-0 bg-white/40 pointer-events-none animate-ping" />}
+                  {devPhoto && (
+                    <div className="absolute bottom-2 left-2 z-20 bg-black/80 backdrop-blur-sm px-2.5 py-1 rounded-lg border border-slate-800 text-[11px] font-mono flex items-center gap-2 text-slate-200">
+                      <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Foto #{devPhoto.snapshotIndex}</span>
+                      <span className="text-slate-500">•</span>
+                      <span className="text-slate-400">{devPhoto.timestamp}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
 
         {/* QUADRANTES PARA CÂMERAS CONECTADAS */}
         {activeCameras.map((cam) => (

@@ -537,6 +537,7 @@ export default function App() {
         {activeTab === 'studio' && (
           <TimelapseStudioTab
             cameras={cameras}
+            adbConfig={adbConfig}
             cloudConfig={cloudConfig}
             session={session}
             onOpenDocsModal={() => setShowDocsModal(true)}
