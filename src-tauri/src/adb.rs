@@ -45,6 +45,7 @@ pub struct AdbManager;
 impl AdbManager {
     /// Ativa o modo Wi-Fi (porta TCP 5555) no celular via cabo USB
     pub async fn enable_tcpip(port: Option<u16>) -> Result<String, String> {
+        let _ = crate::process_utils::ensure_adb_installed().await;
         let port_num = port.unwrap_or(5555);
         let port_str = port_num.to_string();
 
@@ -52,14 +53,14 @@ impl AdbManager {
             .args(["tcpip", &port_str])
             .output()
             .await
-            .map_err(|e| format!("Erro ao executar adb: {}. Certifique-se de que o Platform-Tools do Android está instalado.", e))?;
+            .map_err(|e| format!("Erro ao executar adb: {}.", e))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let combined = format!("{} {}", stdout, stderr);
 
         if output.status.success() || combined.contains("restarting in TCP mode") {
-            Ok(format!("Modo Wi-Fi ativado no celular com sucesso na porta {}! Agora você já pode desconectar o cabo se quiser e conectar via IP.", port_num))
+            Ok(format!("Modo Wi-Fi ativado no celular com sucesso na porta {}! Agora você já pode desconectar o cabo se quiser e conectar automaticamente via Wi-Fi.", port_num))
         } else {
             let err = if !stderr.trim().is_empty() { stderr.to_string() } else { stdout.to_string() };
             Err(format!("Falha ao ativar modo Wi-Fi: {}. Certifique-se de que o celular está conectado pelo cabo USB com a Depuração USB autorizada.", err.trim()))
@@ -72,7 +73,7 @@ impl AdbManager {
             .args(["devices", "-l"])
             .output()
             .await
-            .map_err(|e| format!("Erro ao executar binário 'adb': {}. Certifique-se de que o Android SDK Platform-Tools está instalado.", e))?;
+            .map_err(|e| format!("Erro ao executar binário 'adb': {}.", e))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut devices = Vec::new();
@@ -109,8 +110,299 @@ impl AdbManager {
         Ok(devices)
     }
 
+    /// Preenche o nível de bateria de um dispositivo conectado via dumpsys battery
+    async fn populate_battery_level(dev: &mut AdbDeviceInfo) {
+        if let Ok(battery_out) = create_async_command("adb")
+            .args(["-s", &dev.serial, "shell", "dumpsys", "battery"])
+            .output()
+            .await
+        {
+            let b_str = String::from_utf8_lossy(&battery_out.stdout);
+            for l in b_str.lines() {
+                if l.trim().starts_with("level:") {
+                    if let Some(lvl) = l.split(':').nth(1) {
+                        if let Ok(val) = lvl.trim().parse::<u8>() {
+                            dev.battery_level = Some(val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Descobre o IP Wi-Fi de um celular conectado via USB (`ip route` / `ip addr show wlan0`)
+    async fn detect_phone_wifi_ip_via_usb(usb_serial: &str) -> Option<String> {
+        if let Ok(out) = create_async_command("adb")
+            .args(["-s", usb_serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"])
+            .output()
+            .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("inet ") {
+                    if let Some(ip_cidr) = rest.split_whitespace().next() {
+                        let ip = ip_cidr.split('/').next().unwrap_or("").trim();
+                        if !ip.is_empty() && !ip.starts_with("127.") {
+                            return Some(ip.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(out) = create_async_command("adb")
+            .args(["-s", usb_serial, "shell", "ip", "route"])
+            .output()
+            .await
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if line.contains("wlan0") && line.contains("src ") {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    for idx in 0..parts.len() {
+                        if parts[idx] == "src" && idx + 1 < parts.len() {
+                            let ip = parts[idx + 1].trim();
+                            if !ip.is_empty() && !ip.starts_with("127.") {
+                                return Some(ip.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Detecta os prefixos de sub-rede local /24 do computador (ex: "192.168.1", "192.168.0")
+    fn get_local_subnet_prefixes(hint_ip: Option<&str>) -> Vec<String> {
+        let mut prefixes = Vec::new();
+
+        // 1. Se houver um IP salvo anteriormente, prioriza a sub-rede dele primeiro
+        if let Some(h) = hint_ip {
+            let clean = h.trim().split(':').next().unwrap_or("").trim();
+            let octets: Vec<&str> = clean.split('.').collect();
+            if octets.len() == 4 {
+                let pref = format!("{}.{}.{}", octets[0], octets[1], octets[2]);
+                if !prefixes.contains(&pref) {
+                    prefixes.push(pref);
+                }
+            }
+        }
+
+        // 2. Descobre o IP local da placa de rede ativa via socket UDP sem enviar pacotes
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect("8.8.8.8:80").is_ok() {
+                if let Ok(local_addr) = sock.local_addr() {
+                    if let std::net::IpAddr::V4(ipv4) = local_addr.ip() {
+                        let octs = ipv4.octets();
+                        if octs[0] != 127 {
+                            let pref = format!("{}.{}.{}", octs[0], octs[1], octs[2]);
+                            if !prefixes.contains(&pref) {
+                                prefixes.push(pref);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        prefixes
+    }
+
+    /// Varre em paralelo a rede local (sub-rede /24) procurando dispositivos Android com porta TCP 5555 aberta
+    pub async fn scan_lan_for_adb_port(hint_ip: Option<&str>) -> Vec<String> {
+        let mut open_targets = Vec::new();
+
+        // 1. Tenta mDNS nativo do ADB (Android 11+)
+        if let Ok(mdns_out) = create_async_command("adb")
+            .args(["mdns", "services"])
+            .output()
+            .await
+        {
+            let stdout = String::from_utf8_lossy(&mdns_out.stdout);
+            for line in stdout.lines() {
+                for token in line.split_whitespace() {
+                    if token.contains(':') && token.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                        if !open_targets.contains(&token.to_string()) {
+                            open_targets.push(token.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Varredura TCP paralela ultrarrápida (1..=254) na porta 5555 das sub-redes locais
+        let prefixes = Self::get_local_subnet_prefixes(hint_ip);
+        for prefix in prefixes {
+            let mut handles = Vec::with_capacity(254);
+            for host in 1..=254u8 {
+                let target_addr = format!("{}.{}:5555", prefix, host);
+                handles.push(tokio::spawn(async move {
+                    if let Ok(addr) = target_addr.parse::<std::net::SocketAddr>() {
+                        if tokio::time::timeout(
+                            Duration::from_millis(300),
+                            tokio::net::TcpStream::connect(&addr),
+                        )
+                        .await
+                        .map(|r| r.is_ok())
+                        .unwrap_or(false)
+                        {
+                            return Some(target_addr);
+                        }
+                    }
+                    None
+                }));
+            }
+
+            for h in handles {
+                if let Ok(Some(found)) = h.await {
+                    if !open_targets.contains(&found) {
+                        open_targets.push(found);
+                    }
+                }
+            }
+
+            if !open_targets.is_empty() {
+                break;
+            }
+        }
+
+        open_targets
+    }
+
+    /// Procura e conecta automaticamente ao celular Android via USB ou varredura inteligente de Wi-Fi (sem precisar digitar o IP)
+    pub async fn auto_discover_and_connect(
+        state: &crate::state::AppState,
+        hint_ip: Option<&str>,
+    ) -> Result<AdbDeviceInfo, String> {
+        // 0. Garante que o motor ADB (adb.exe + DLLs) esteja instalado automaticamente
+        let _ = crate::process_utils::ensure_adb_installed().await?;
+
+        let saved_wifi = {
+            let cfg = state.adb_config.read().await;
+            cfg.wifi_address.clone()
+        };
+        let effective_hint = hint_ip
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| if !saved_wifi.trim().is_empty() { Some(saved_wifi.as_str()) } else { None });
+
+        // 1. Verifica dispositivos que já estão conectados via USB ou Wi-Fi
+        if let Ok(mut existing) = Self::query_adb_devices().await {
+            if existing.iter().any(|d| d.state.eq_ignore_ascii_case("offline"))
+                && !existing.iter().any(|d| d.is_connected)
+            {
+                let _ = create_async_command("adb").args(["reconnect", "offline"]).output().await;
+                sleep(Duration::from_millis(300)).await;
+                if let Ok(refreshed) = Self::query_adb_devices().await {
+                    existing = refreshed;
+                }
+            }
+
+            // Se houver um aparelho conectado por cabo USB, descobre o IP Wi-Fi dele automaticamente e já habilita TCP 5555!
+            if let Some(mut usb_dev) = existing
+                .iter()
+                .find(|d| d.is_connected && !d.serial.contains(':'))
+                .cloned()
+            {
+                if let Some(phone_ip) = Self::detect_phone_wifi_ip_via_usb(&usb_dev.serial).await {
+                    let wifi_target = format!("{}:5555", phone_ip);
+                    let _ = create_async_command("adb")
+                        .args(["-s", &usb_dev.serial, "tcpip", "5555"])
+                        .output()
+                        .await;
+                    sleep(Duration::from_millis(400)).await;
+                    let _ = create_async_command("adb")
+                        .args(["connect", &wifi_target])
+                        .output()
+                        .await;
+                    let mut cfg = state.adb_config.write().await;
+                    cfg.wifi_address = wifi_target;
+                }
+                Self::populate_battery_level(&mut usb_dev).await;
+                *state.adb_active_serial.write().await = Some(usb_dev.serial.clone());
+                return Ok(usb_dev);
+            }
+
+            // Se já houver um dispositivo Wi-Fi online
+            if let Some(mut wifi_dev) = existing.iter().find(|d| d.is_connected).cloned() {
+                Self::populate_battery_level(&mut wifi_dev).await;
+                *state.adb_active_serial.write().await = Some(wifi_dev.serial.clone());
+                if wifi_dev.serial.contains(':') {
+                    let mut cfg = state.adb_config.write().await;
+                    cfg.wifi_address = wifi_dev.serial.clone();
+                }
+                return Ok(wifi_dev);
+            }
+        }
+
+        // 2. Tenta primeiro o último IP conhecido (se houver) com timeout rápido
+        if let Some(hint) = effective_hint {
+            let clean = hint.trim();
+            if !clean.is_empty() {
+                let target = if clean.contains(':') {
+                    clean.to_string()
+                } else {
+                    format!("{}:5555", clean)
+                };
+                if let Ok(addr) = target.parse::<std::net::SocketAddr>() {
+                    if tokio::time::timeout(
+                        Duration::from_millis(400),
+                        tokio::net::TcpStream::connect(&addr),
+                    )
+                    .await
+                    .map(|r| r.is_ok())
+                    .unwrap_or(false)
+                    {
+                        let _ = create_async_command("adb").args(["connect", &target]).output().await;
+                        if let Ok(devs) = Self::query_adb_devices().await {
+                            if let Some(mut online) = devs.into_iter().find(|d| d.is_connected) {
+                                Self::populate_battery_level(&mut online).await;
+                                *state.adb_active_serial.write().await = Some(online.serial.clone());
+                                let mut cfg = state.adb_config.write().await;
+                                cfg.wifi_address = online.serial.clone();
+                                return Ok(online);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Faz varredura automática na rede local (sub-rede /24 na porta 5555 + mDNS)
+        log::info!("Iniciando varredura automática da rede local para localizar o celular Android via ADB...");
+        let candidates = Self::scan_lan_for_adb_port(effective_hint).await;
+        for target in candidates {
+            let _ = create_async_command("adb")
+                .args(["connect", &target])
+                .output()
+                .await;
+        }
+
+        let devices = Self::query_adb_devices().await?;
+        if let Some(mut online) = devices.iter().find(|d| d.is_connected).cloned() {
+            Self::populate_battery_level(&mut online).await;
+            *state.adb_active_serial.write().await = Some(online.serial.clone());
+            if online.serial.contains(':') {
+                let mut cfg = state.adb_config.write().await;
+                cfg.wifi_address = online.serial.clone();
+            }
+            return Ok(online);
+        }
+
+        if let Some(unauth) = devices.iter().find(|d| d.state.eq_ignore_ascii_case("unauthorized")) {
+            return Err(format!(
+                "Celular encontrado automaticamente em {}, mas aguarda autorização! Desbloqueie a tela do celular e toque em 'Sempre permitir deste computador' -> 'Permitir'.",
+                unauth.serial
+            ));
+        }
+
+        Err("Nenhum celular Android foi encontrado via USB ou na rede Wi-Fi (porta 5555). Dica: Se você reiniciou o celular recentemente, conecte-o 1 vez pelo cabo USB para que o PrintPulse ative a porta 5555 e descubra o novo IP automaticamente.".into())
+    }
+
     /// Testa a conexão do ADB e retorna o dispositivo conectado e online
     pub async fn test_connection(wifi_addr: Option<&str>) -> Result<AdbDeviceInfo, String> {
+        let _ = crate::process_utils::ensure_adb_installed().await?;
         let mut target_wifi: Option<String> = None;
 
         // Se houver endereço Wi-Fi especificado, tenta conectar primeiro
@@ -128,7 +420,7 @@ impl AdbManager {
                     .args(["connect", &target])
                     .output()
                     .await
-                    .map_err(|e| format!("Erro ao executar binário 'adb': {}. Certifique-se de que o Android Platform-Tools está no PATH.", e))?;
+                    .map_err(|e| format!("Erro ao executar binário 'adb': {}.", e))?;
 
                 let conn_stdout = String::from_utf8_lossy(&conn_output.stdout);
                 let conn_stderr = String::from_utf8_lossy(&conn_output.stderr);
@@ -136,16 +428,24 @@ impl AdbManager {
 
                 log::info!("[ADB connect] {}", combined.trim());
 
+                // Se o IP informado recusar ou mudar via DHCP, tenta buscar automaticamente na sub-rede!
                 if combined.contains("Connection refused")
                     || combined.contains("cannot connect")
                     || combined.contains("failed to connect")
                     || combined.contains("No route to host")
                 {
-                    return Err(format!(
-                        "Falha ao conectar via Wi-Fi ao endereço {}: {}. Dica: Conecte o celular via cabo USB uma vez e clique em 'Ativar Modo Wi-Fi (adb tcpip 5555)' antes de conectar sem fio.",
-                        target,
-                        combined.trim()
-                    ));
+                    let discovered = Self::scan_lan_for_adb_port(Some(&target)).await;
+                    for cand in &discovered {
+                        let _ = create_async_command("adb").args(["connect", cand]).output().await;
+                    }
+                    if let Some(first_found) = discovered.first() {
+                        target_wifi = Some(first_found.clone());
+                    } else {
+                        return Err(format!(
+                            "Não foi possível conectar ao IP {} e nenhum outro IP respondeu na porta 5555. Conecte o celular via cabo USB uma vez e clique em 'Auto-Detectar Celular' para ativar o modo sem fio automaticamente.",
+                            target
+                        ));
+                    }
                 }
             }
         }
@@ -165,6 +465,19 @@ impl AdbManager {
             }
         }
 
+        // Se ainda não houver nenhum online, faz varredura rápida na rede local (porta 5555)
+        if !devices.iter().any(|d| d.is_connected) {
+            let discovered = Self::scan_lan_for_adb_port(target_wifi.as_deref()).await;
+            for cand in &discovered {
+                let _ = create_async_command("adb").args(["connect", cand]).output().await;
+            }
+            if !discovered.is_empty() {
+                if let Ok(refreshed) = Self::query_adb_devices().await {
+                    devices = refreshed;
+                }
+            }
+        }
+
         // 1. Prioriza dispositivo ONLINE ("device") que corresponda ao IP Wi-Fi solicitado (se informado)
         let selected_online = if let Some(ref target) = target_wifi {
             devices
@@ -173,7 +486,6 @@ impl AdbManager {
                 .or_else(|| devices.iter().find(|d| d.is_connected))
                 .cloned()
         } else {
-            // Se modo USB, prioriza serial USB (sem ':') que esteja online, ou qualquer online
             devices
                 .iter()
                 .find(|d| d.is_connected && !d.serial.contains(':'))
@@ -182,23 +494,7 @@ impl AdbManager {
         };
 
         if let Some(mut dev_clone) = selected_online {
-            // Tenta obter nível de bateria via dumpsys battery
-            if let Ok(battery_out) = create_async_command("adb")
-                .args(["-s", &dev_clone.serial, "shell", "dumpsys", "battery"])
-                .output()
-                .await
-            {
-                let b_str = String::from_utf8_lossy(&battery_out.stdout);
-                for l in b_str.lines() {
-                    if l.trim().starts_with("level:") {
-                        if let Some(lvl) = l.split(':').nth(1) {
-                            if let Ok(val) = lvl.trim().parse::<u8>() {
-                                dev_clone.battery_level = Some(val);
-                            }
-                        }
-                    }
-                }
-            }
+            Self::populate_battery_level(&mut dev_clone).await;
             return Ok(dev_clone);
         }
 
@@ -218,60 +514,20 @@ impl AdbManager {
             ));
         }
 
-        Err("Nenhum dispositivo Android detectado via ADB. Verifique se o cabo USB está conectado com Depuração USB ativa ou se o IP do Wi-Fi está correto.".into())
+        Err("Nenhum dispositivo Android detectado via USB ou na rede Wi-Fi (porta 5555). Conecte o cabo USB com Depuração USB ativa ou ative a porta 5555 no aparelho.".into())
     }
 
-    /// Tenta descobrir ou recuperar automaticamente o serial de um dispositivo Android online
+    /// Tenta descobrir ou recuperar automaticamente o serial de um dispositivo Android online (incluindo busca de novo IP na LAN)
     pub async fn try_auto_reconnect(state: &crate::state::AppState) -> Option<String> {
         let adb_conf = state.adb_config.read().await.clone();
         if !adb_conf.enabled {
             return None;
         }
 
-        // 1. Consulta dispositivos já conectados e online
-        if let Ok(devices) = Self::query_adb_devices().await {
-            let online = if adb_conf.connection_mode == "wifi" && !adb_conf.wifi_address.trim().is_empty() {
-                let addr = adb_conf.wifi_address.trim();
-                let target = if addr.contains(':') { addr.to_string() } else { format!("{}:5555", addr) };
-                devices
-                    .iter()
-                    .find(|d| d.is_connected && d.serial == target)
-                    .or_else(|| devices.iter().find(|d| d.is_connected))
-                    .cloned()
-            } else {
-                devices
-                    .iter()
-                    .find(|d| d.is_connected && !d.serial.contains(':'))
-                    .or_else(|| devices.iter().find(|d| d.is_connected))
-                    .cloned()
-            };
+        let _ = crate::process_utils::ensure_adb_installed().await;
 
-            if let Some(dev) = online {
-                *state.adb_active_serial.write().await = Some(dev.serial.clone());
-                return Some(dev.serial);
-            }
-        }
-
-        // 2. Se estiver em modo Wi-Fi e com IP preenchido, tenta `adb connect` silenciosamente
-        if adb_conf.connection_mode == "wifi" && !adb_conf.wifi_address.trim().is_empty() {
-            let addr = adb_conf.wifi_address.trim();
-            let target = if addr.contains(':') {
-                addr.to_string()
-            } else {
-                format!("{}:5555", addr)
-            };
-
-            let _ = create_async_command("adb")
-                .args(["connect", &target])
-                .output()
-                .await;
-
-            if let Ok(devices) = Self::query_adb_devices().await {
-                if let Some(dev) = devices.into_iter().find(|d| d.is_connected) {
-                    *state.adb_active_serial.write().await = Some(dev.serial.clone());
-                    return Some(dev.serial);
-                }
-            }
+        if let Ok(dev) = Self::auto_discover_and_connect(state, Some(&adb_conf.wifi_address)).await {
+            return Some(dev.serial);
         }
 
         *state.adb_active_serial.write().await = None;

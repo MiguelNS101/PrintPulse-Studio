@@ -469,20 +469,20 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
             )}
           </div>
 
-          {/* Barra de IP persistente do ADB */}
+          {/* Barra de Conexão Rápida e Auto-Descoberta do ADB */}
           <div className="bg-slate-950/95 border-t border-slate-800 p-2.5 px-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="text-[11px] text-slate-400 font-medium">IP Wi-Fi (ADB):</span>
               <input
                 type="text"
                 value={adbIpInput}
                 onChange={(e) => setAdbIpInput(e.target.value)}
-                placeholder="192.168.1.150:5555"
-                className="bg-slate-900 border border-slate-800 focus:border-cyan-500 rounded-lg px-2.5 py-1 text-xs text-emerald-300 font-mono w-44 outline-none"
+                placeholder="Auto-detectado na rede"
+                className="bg-slate-900 border border-slate-800 focus:border-cyan-500 rounded-lg px-2.5 py-1 text-xs text-emerald-300 font-mono w-40 outline-none"
               />
               <button
                 onClick={handleSaveAdbIp}
-                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold rounded-lg text-[11px] transition-colors shadow-sm"
+                className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-lg text-[11px] transition-colors border border-slate-700"
               >
                 {ipSavedAlert ? '✓ IP Salvo!' : 'Salvar IP'}
               </button>
@@ -491,17 +491,48 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
             <div className="flex items-center gap-2 text-[11px]">
               <button
                 onClick={async () => {
+                  try {
+                    const res = await bridge.autoDiscoverAdb(adbIpInput || undefined);
+                    if (res.serial.includes(':')) {
+                      setAdbIpInput(res.serial);
+                      ConfigStorage.saveAdbIp(res.serial);
+                      ConfigStorage.saveAdbConfig({
+                        ...adbConfig,
+                        isConnected: true,
+                        deviceModel: res.model,
+                        serial: res.serial,
+                        batteryLevel: res.batteryLevel,
+                        connectionMode: 'wifi',
+                        wifiAddress: res.serial,
+                      });
+                    }
+                    alert(`Celular encontrado e conectado automaticamente!\nAparelho: ${res.model} (${res.serial})`);
+                  } catch (e: any) {
+                    alert(`Erro na auto-descoberta ADB: ${e.message || e}`);
+                  }
+                }}
+                className="px-2.5 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold transition-colors shadow-sm"
+                title="Varre automaticamente USB e Wi-Fi local (porta 5555) sem precisar olhar o IP no celular"
+              >
+                🔍 Auto-Conectar (Sem IP)
+              </button>
+              <button
+                onClick={async () => {
                   handleSaveAdbIp();
                   try {
                     const res = await bridge.testAdbConnection(adbIpInput || undefined);
+                    if (res.serial.includes(':')) {
+                      setAdbIpInput(res.serial);
+                      ConfigStorage.saveAdbIp(res.serial);
+                    }
                     alert(`Conectado com sucesso ao aparelho: ${res.model} (${res.serial})`);
                   } catch (e: any) {
                     alert(`Erro ao conectar via ADB: ${e.message || e}`);
                   }
                 }}
-                className="text-cyan-400 hover:text-cyan-300 hover:underline font-mono"
+                className="text-emerald-400 hover:text-emerald-300 hover:underline font-mono"
               >
-                ⚡ Conectar Celular
+                ⚡ Testar IP
               </button>
             </div>
           </div>

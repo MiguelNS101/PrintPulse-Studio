@@ -297,6 +297,39 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
     }
   };
 
+  // Auto-Procurar e Conectar ADB automaticamente na sub-rede Wi-Fi ou USB (sem precisar saber o IP)
+  const [autoDiscoveringAdb, setAutoDiscoveringAdb] = useState(false);
+
+  const handleAutoDiscoverAdb = async () => {
+    setAutoDiscoveringAdb(true);
+    setAdbStatusMsg('Varrendo USB e rede Wi-Fi local (porta 5555) automaticamente...');
+    try {
+      const res = await bridge.autoDiscoverAdb(adbConfig.wifiAddress || undefined);
+      const isWifiSerial = res.serial.includes(':');
+      const nextConfig: AdbConfig = {
+        ...adbConfig,
+        enabled: true,
+        isConnected: true,
+        deviceModel: res.model,
+        serial: res.serial,
+        batteryLevel: res.batteryLevel,
+        connectionMode: isWifiSerial ? 'wifi' : adbConfig.connectionMode,
+        wifiAddress: isWifiSerial ? res.serial : adbConfig.wifiAddress,
+      };
+      setAdbConfig(nextConfig);
+      ConfigStorage.saveAdbConfig(nextConfig);
+      if (isWifiSerial) {
+        ConfigStorage.saveAdbIp(res.serial);
+      }
+      setAdbStatusMsg(`Auto-Conectado: ${res.model} (${res.serial})`);
+    } catch (err: any) {
+      setAdbConfig((prev) => ({ ...prev, isConnected: false, deviceModel: undefined, batteryLevel: undefined }));
+      setAdbStatusMsg(err.message || 'Nenhum celular encontrado automaticamente.');
+    } finally {
+      setAutoDiscoveringAdb(false);
+    }
+  };
+
   // Testar Conexão ADB Real
   const handleTestAdb = async () => {
     setTestingAdb(true);
@@ -304,13 +337,20 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
     try {
       const target = adbConfig.connectionMode === 'wifi' ? adbConfig.wifiAddress : undefined;
       const res = await bridge.testAdbConnection(target);
-      setAdbConfig((prev) => ({
-        ...prev,
+      const isWifiSerial = res.serial.includes(':');
+      const nextConfig: AdbConfig = {
+        ...adbConfig,
         isConnected: true,
         deviceModel: res.model,
         serial: res.serial,
         batteryLevel: res.batteryLevel,
-      }));
+        wifiAddress: isWifiSerial ? res.serial : adbConfig.wifiAddress,
+      };
+      setAdbConfig(nextConfig);
+      ConfigStorage.saveAdbConfig(nextConfig);
+      if (isWifiSerial) {
+        ConfigStorage.saveAdbIp(res.serial);
+      }
       setAdbStatusMsg(`Conectado: ${res.model}`);
     } catch (err: any) {
       setAdbConfig((prev) => ({ ...prev, isConnected: false, deviceModel: undefined, batteryLevel: undefined }));
@@ -326,8 +366,9 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
     setAdbStatusMsg(null);
     try {
       const res = await bridge.enableAdbTcpip(5555);
+      // Tenta descobrir o IP e já conectar automaticamente!
+      await handleAutoDiscoverAdb();
       alert(res);
-      setAdbStatusMsg('Porta TCP 5555 aberta no celular! Agora digite o IP e clique em "Testar Conexão ADB".');
     } catch (err: any) {
       alert(`Falha ao ativar modo Wi-Fi no celular: ${err.message || err}`);
     } finally {
@@ -815,9 +856,18 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
                   <span>{testingPhoto ? 'Capturando...' : '📸 Testar Foto'}</span>
                 </button>
                 <button
+                  onClick={handleAutoDiscoverAdb}
+                  disabled={autoDiscoveringAdb || testingAdb}
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold bg-cyan-500 hover:bg-cyan-400 text-slate-950 flex items-center gap-1.5 transition-all shadow-sm disabled:opacity-50"
+                  title="Procura automaticamente o celular na USB ou varre a rede Wi-Fi (porta 5555) sem precisar olhar o IP"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${autoDiscoveringAdb ? 'animate-spin' : ''}`} />
+                  <span>{autoDiscoveringAdb ? 'Procurando na Rede...' : '🔍 Auto-Procurar & Conectar (Sem IP)'}</span>
+                </button>
+                <button
                   onClick={handleTestAdb}
-                  disabled={testingAdb}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 flex items-center gap-1.5 transition-all shadow-sm"
+                  disabled={testingAdb || autoDiscoveringAdb}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 flex items-center gap-1.5 transition-all shadow-sm disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${testingAdb ? 'animate-spin' : ''}`} />
                   <span>Testar Conexão ADB</span>

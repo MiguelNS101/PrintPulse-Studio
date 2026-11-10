@@ -24,8 +24,8 @@ import {
 } from '../types';
 
 interface HeaderProps {
-  activeTab: 'devices' | 'live' | 'studio';
-  setActiveTab: (tab: 'devices' | 'live' | 'studio') => void;
+  activeTab: 'devices' | 'precheck' | 'live' | 'studio';
+  setActiveTab: (tab: 'devices' | 'precheck' | 'live' | 'studio') => void;
   session: SessionMetadata | null;
   onStartSession: () => void;
   onStopSession: () => void;
@@ -41,6 +41,7 @@ interface HeaderProps {
   onMarkNotificationsRead: () => void;
   onClearNotifications: () => void;
   onTestDesktopNotification: () => void;
+  preCheckProgress?: { checked: number; total: number };
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -61,6 +62,7 @@ export const Header: React.FC<HeaderProps> = ({
   onMarkNotificationsRead,
   onClearNotifications,
   onTestDesktopNotification,
+  preCheckProgress,
 }) => {
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
@@ -115,7 +117,7 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
 
           {/* Abas Principais */}
-          <nav className="flex items-center bg-slate-900/90 p-1 rounded-xl border border-slate-800">
+          <nav className="flex items-center bg-slate-900/90 p-1 rounded-xl border border-slate-800 flex-wrap">
             <button
               onClick={() => setActiveTab('devices')}
               className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1.5 ${
@@ -127,6 +129,29 @@ export const Header: React.FC<HeaderProps> = ({
               <span>1. Dispositivos & Config</span>
             </button>
             <button
+              onClick={() => setActiveTab('precheck')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1.5 ${
+                activeTab === 'precheck'
+                  ? 'bg-cyan-500 text-slate-950 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+              }`}
+            >
+              <span>2. Pré-Check</span>
+              {preCheckProgress && preCheckProgress.total > 0 && (
+                <span
+                  className={`text-[10px] font-mono px-1.5 py-0.2 rounded ${
+                    activeTab === 'precheck'
+                      ? 'bg-slate-950/30 text-slate-950 font-bold'
+                      : preCheckProgress.checked === preCheckProgress.total
+                        ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
+                        : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {preCheckProgress.checked}/{preCheckProgress.total}
+                </span>
+              )}
+            </button>
+            <button
               onClick={() => setActiveTab('live')}
               className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1.5 relative ${
                 activeTab === 'live'
@@ -134,7 +159,7 @@ export const Header: React.FC<HeaderProps> = ({
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
-              <span>2. Monitoramento ao Vivo</span>
+              <span>3. Monitoramento ao Vivo</span>
               {session?.isActive && (
                 <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse"></span>
               )}
@@ -147,7 +172,7 @@ export const Header: React.FC<HeaderProps> = ({
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
-              <span>3. Estúdio & Exportação</span>
+              <span>4. Estúdio & Exportação</span>
             </button>
           </nav>
         </div>

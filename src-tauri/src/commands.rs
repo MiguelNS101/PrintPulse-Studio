@@ -28,6 +28,31 @@ pub async fn test_rtsp_camera(rtsp_url: String) -> Result<String, String> {
     CameraManager::test_rtsp_stream(&rtsp_url).await
 }
 
+/// Garante que o motor ADB (adb.exe + DLLs) esteja instalado automaticamente e retorna o caminho
+#[tauri::command]
+pub async fn ensure_adb_ready() -> Result<String, String> {
+    crate::process_utils::ensure_adb_installed().await
+}
+
+/// Procura e conecta automaticamente ao celular Android via USB ou varredura inteligente de rede Wi-Fi (porta 5555)
+#[tauri::command]
+pub async fn auto_discover_adb(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    wifi_hint: Option<String>,
+) -> Result<AdbDeviceInfo, String> {
+    let dev = AdbManager::auto_discover_and_connect(&state, wifi_hint.as_deref()).await?;
+    *state.adb_active_serial.write().await = Some(dev.serial.clone());
+
+    let procs = state.processes.lock().await;
+    if !procs.adb_task_running.load(Ordering::SeqCst) {
+        procs.adb_task_running.store(true, Ordering::SeqCst);
+        AdbManager::start_polling_worker(app.clone(), (*state).clone());
+    }
+
+    Ok(dev)
+}
+
 /// Testa conexão com celular Android via ADB (Cabo ou Wi-Fi)
 #[tauri::command]
 pub async fn test_adb_connection(

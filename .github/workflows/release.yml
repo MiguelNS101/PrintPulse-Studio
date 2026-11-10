@@ -1,23 +1,30 @@
-name: Build Portable EXE & GitHub Release
+name: Build Self-Contained Portable EXE & Auto Release
 
 on:
-  # 1. Disparo automático ao enviar uma tag de versão (ex: git tag v0.1.0 && git push origin v0.1.0)
+  # 1. Disparo automático a cada push na branch principal (incrementa versão e cria Release automaticamente)
   push:
+    branches:
+      - main
+      - master
     tags:
       - "v*"
 
-  # 2. Disparo manual com 1 clique pela aba "Actions" do GitHub
+  # 2. Disparo manual com 1 clique pela aba "Actions" do GitHub com controle de SemVer
   workflow_dispatch:
     inputs:
-      tag_name:
-        description: "Tag da versão para publicar no GitHub Release (ex: v0.1.0)"
+      bump_type:
+        description: "Tipo de incremento automático de versão (SemVer)"
         required: false
-        default: "v0.1.0"
-        type: string
-      release_title:
-        description: "Título da Release no GitHub"
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      custom_tag:
+        description: "Tag manual opcional (ex: v1.2.0 — deixe em branco para cálculo automático)"
         required: false
-        default: "PrintPulse Studio - Edição Portátil Windows (x64)"
+        default: ""
         type: string
       prerelease:
         description: "Marcar como Pré-lançamento (Pre-release)?"
@@ -28,14 +35,114 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-windows-portable:
-    name: Compilar Executável Portátil (.exe) & Publicar Release
+    name: Compilar EXE Único (ADB Embutido) & Publicar Release Automática
     runs-on: windows-latest
 
     steps:
-      - name: 📥 Baixar código-fonte (Checkout)
+      - name: 📥 Baixar código-fonte e histórico de tags (Checkout)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🏷️ Calcular Versão SemVer Automaticamente & Sincronizar Manifesto
+        id: semver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Garante que todas as tags remotas estejam carregadas
+          git fetch --tags --force 2>$null
+
+          $customTag = "${{ github.event.inputs.custom_tag }}".Trim()
+          $bumpInput = "${{ github.event.inputs.bump_type }}".Trim().ToLower()
+          if ([string]::IsNullOrWhiteSpace($bumpInput)) {
+            $bumpInput = "patch"
+          }
+
+          # Se o workflow foi acionado por push de tag (v*), usa a própria tag
+          if (-not [string]::IsNullOrWhiteSpace($customTag)) {
+            $nextTag = if ($customTag.StartsWith("v")) { $customTag } else { "v$customTag" }
+          } elseif ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}".StartsWith("v")) {
+            $nextTag = "${{ github.ref_name }}"
+          } else {
+            # Procura a última tag SemVer (vX.Y.Z) no repositório
+            $tags = git tag -l "v*" --sort=-v:refname
+            $latestTag = $null
+            foreach ($t in $tags) {
+              if ($t -match "^v(\d+)\.(\d+)\.(\d+)$") {
+                $latestTag = $t
+                break
+              }
+            }
+
+            if (-not $latestTag) {
+              $nextTag = "v0.1.0"
+              Write-Host "Nenhuma tag anterior encontrada. Iniciando em $nextTag" -ForegroundColor Cyan
+            } else {
+              $null = $latestTag -match "^v(\d+)\.(\d+)\.(\d+)$"
+              [int]$major = $matches[1]
+              [int]$minor = $matches[2]
+              [int]$patch = $matches[3]
+
+              # Detecta tipo de incremento pela mensagem do último commit ou pelo input do workflow
+              $commitMsg = (git log -1 --pretty=%B) -join " "
+              $effectiveBump = $bumpInput
+              if ($commitMsg -match "\[major\]|BREAKING CHANGE") {
+                $effectiveBump = "major"
+              } elseif ($commitMsg -match "\[minor\]|^feat(\(.*\))?:") {
+                $effectiveBump = "minor"
+              }
+
+              switch ($effectiveBump) {
+                "major" {
+                  $major += 1
+                  $minor = 0
+                  $patch = 0
+                }
+                "minor" {
+                  $minor += 1
+                  $patch = 0
+                }
+                default {
+                  $patch += 1
+                }
+              }
+
+              $nextTag = "v$major.$minor.$patch"
+              Write-Host "Última versão encontrada: $latestTag -> Nova versão calculada ($effectiveBump): $nextTag" -ForegroundColor Green
+            }
+          }
+
+          $cleanVersion = $nextTag.TrimStart("v")
+
+          # Atualiza versão em package.json, src-tauri/tauri.conf.json e src-tauri/Cargo.toml
+          if (Test-Path "package.json") {
+            $pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
+            $pkg.version = $cleanVersion
+            $pkg | ConvertTo-Json -Depth 20 | Set-Content "package.json" -Encoding UTF8
+          }
+
+          if (Test-Path "src-tauri\tauri.conf.json") {
+            $tauriConf = Get-Content "src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json
+            $tauriConf.version = $cleanVersion
+            $tauriConf | ConvertTo-Json -Depth 20 | Set-Content "src-tauri\tauri.conf.json" -Encoding UTF8
+          }
+
+          if (Test-Path "src-tauri\Cargo.toml") {
+            $cargoContent = Get-Content "src-tauri\Cargo.toml" -Raw
+            $cargoContent = [regex]::Replace($cargoContent, '(?m)^version\s*=\s*"[^"]+"', "version = `"$cleanVersion`"", 1)
+            Set-Content "src-tauri\Cargo.toml" -Value $cargoContent -Encoding UTF8
+          }
+
+          "tag_name=$nextTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          "version=$cleanVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          "release_title=PrintPulse Studio $nextTag - Executável Portátil Único (Windows x64)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
 
       - name: 🟢 Configurar Node.js 20
         uses: actions/setup-node@v4
@@ -52,6 +159,28 @@ jobs:
         with:
           workspaces: "src-tauri -> target"
 
+      - name: 🤖 Baixar e Embutir Android Platform-Tools (ADB) Dentro do Binário (.EXE)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $embedDir = "src-tauri\embedded_adb"
+          New-Item -ItemType Directory -Path $embedDir -Force | Out-Null
+
+          Write-Host "Baixando Android SDK Platform-Tools oficial do Google para embutir no .EXE..." -ForegroundColor Cyan
+          $adbZip = Join-Path $env:TEMP "platform-tools-latest-windows.zip"
+          $adbExtract = Join-Path $env:TEMP "platform-tools-extracted"
+
+          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $adbZip -UseBasicParsing
+          Expand-Archive -Path $adbZip -DestinationPath $adbExtract -Force
+
+          $ptDir = Join-Path $adbExtract "platform-tools"
+          Copy-Item -Path (Join-Path $ptDir "adb.exe") -Destination (Join-Path $embedDir "adb.exe") -Force
+          Copy-Item -Path (Join-Path $ptDir "AdbWinApi.dll") -Destination (Join-Path $embedDir "AdbWinApi.dll") -Force
+          Copy-Item -Path (Join-Path $ptDir "AdbWinUsbApi.dll") -Destination (Join-Path $embedDir "AdbWinUsbApi.dll") -Force
+
+          Write-Host "Arquivos ADB prontos em '$embedDir' para compilação embutida no .EXE único!" -ForegroundColor Green
+          Get-ChildItem -Path $embedDir | Format-Table Name, Length -AutoSize
+
       - name: 📦 Instalar dependências do Frontend (NPM)
         run: npm install --legacy-peer-deps
 
@@ -61,10 +190,10 @@ jobs:
       - name: 🏗️ Compilar Frontend React + Vite (dist)
         run: npm run build
 
-      - name: 🚀 Compilar Executável Nativo Tauri (.exe Portátil)
+      - name: 🚀 Compilar Executável Nativo Único (.exe com ADB Embutido)
         shell: pwsh
         run: |
-          Write-Host "Compilando binário portátil do PrintPulse Studio (Tauri v2 Release)..." -ForegroundColor Cyan
+          Write-Host "Compilando binário portátil único do PrintPulse Studio ${{ steps.semver.outputs.tag_name }}..." -ForegroundColor Cyan
           npx tauri build --no-bundle
 
           $exePath = "src-tauri\target\release\printpulse-studio.exe"
@@ -80,149 +209,69 @@ jobs:
             exit 1
           }
 
-          Write-Host "Executável portátil compilado com sucesso: $exePath" -ForegroundColor Green
+          Write-Host "Executável portátil único compilado com sucesso: $exePath" -ForegroundColor Green
           $global:LASTEXITCODE = 0
 
-      - name: 📦 Montar Pacote Portable (.exe Standalone + Kit Portable ZIP com ADB)
+      - name: 📦 Preparar Entrega de Arquivo Único (.EXE Autossuficiente)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-
-          # Determina o nome da versão para nomear os artefatos
-          $versionTag = "${{ github.event.inputs.tag_name }}"
-          if ([string]::IsNullOrWhiteSpace($versionTag)) {
-            if ("${{ github.ref_type }}" -eq "tag") {
-              $versionTag = "${{ github.ref_name }}"
-            } else {
-              $versionTag = "v0.1.0"
-            }
-          }
-
-          Write-Host "Empacotando artefatos para a versão: $versionTag" -ForegroundColor Cyan
+          $versionTag = "${{ steps.semver.outputs.tag_name }}"
 
           $distDir = "dist-release"
-          $portableBundleDir = "PrintPulse-Studio-Portable"
           New-Item -ItemType Directory -Path $distDir -Force | Out-Null
-          New-Item -ItemType Directory -Path $portableBundleDir -Force | Out-Null
 
           $rawExe = "src-tauri\target\release\printpulse-studio.exe"
 
-          # 1. Executável 100% Standalone (Arquivo único .exe para download direto)
-          $standaloneExeName = "PrintPulse-Studio-Portable-x64.exe"
-          Copy-Item -Path $rawExe -Destination (Join-Path $distDir $standaloneExeName) -Force
-          Copy-Item -Path $rawExe -Destination (Join-Path $portableBundleDir "PrintPulse-Studio-Portable.exe") -Force
+          # Entrega apenas o .EXE único (com nome fixo e nome versionado) + SHA256SUMS.txt
+          $exeFixedName = "PrintPulse-Studio-Portable-x64.exe"
+          $exeVersionedName = "PrintPulse-Studio-Portable-$versionTag-x64.exe"
 
-          # 2. Baixa o Android Platform-Tools oficial do Google (adb.exe + DLLs) para embutir no ZIP Portátil
-          try {
-            Write-Host "Baixando Android SDK Platform-Tools oficial (adb.exe) para o pacote ZIP Portátil..." -ForegroundColor Cyan
-            $adbZip = Join-Path $env:TEMP "platform-tools-latest-windows.zip"
-            $adbExtract = Join-Path $env:TEMP "platform-tools-extracted"
-            Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $adbZip -UseBasicParsing
-            Expand-Archive -Path $adbZip -DestinationPath $adbExtract -Force
+          Copy-Item -Path $rawExe -Destination (Join-Path $distDir $exeFixedName) -Force
+          Copy-Item -Path $rawExe -Destination (Join-Path $distDir $exeVersionedName) -Force
 
-            $ptDir = Join-Path $adbExtract "platform-tools"
-            if (Test-Path (Join-Path $ptDir "adb.exe")) {
-              Copy-Item -Path (Join-Path $ptDir "adb.exe") -Destination $portableBundleDir -Force
-              Copy-Item -Path (Join-Path $ptDir "AdbWinApi.dll") -Destination $portableBundleDir -Force
-              Copy-Item -Path (Join-Path $ptDir "AdbWinUsbApi.dll") -Destination $portableBundleDir -Force
-              Write-Host "adb.exe e DLLs incluídos com sucesso na pasta portátil!" -ForegroundColor Green
-            }
-          } catch {
-            Write-Warning "Aviso: Não foi possível baixar o platform-tools opcional: $_"
-          }
-
-          # 3. Cria o guia rápido LEIAME-PORTABLE.txt dentro do pacote portátil
-          $readmeLines = @(
-            "==============================================================================",
-            "          PRINTPULSE STUDIO ($versionTag) - EDIÇÃO PORTÁTIL (WINDOWS x64)",
-            "==============================================================================",
-            "",
-            "COMO USAR:",
-            "1. Basta executar 'PrintPulse-Studio-Portable.exe' (não requer instalação).",
-            "2. Este pacote portátil já inclui o 'adb.exe' oficial (Android Debug Bridge)",
-            "   na mesma pasta, permitindo conectar celulares Android via USB ou Wi-Fi",
-            "   imediatamente sem precisar instalar o Android Studio/SDK no computador.",
-            "",
-            "DICAS DE CONEXÃO ADB (CELULAR ANDROID):",
-            "- No celular, ative as 'Opções do Desenvolvedor' e a 'Depuração USB'.",
-            "- Ao conectar o cabo USB pela primeira vez, marque 'Sempre permitir deste",
-            "  computador' na tela do celular e toque em Permitir.",
-            "- Recomendado utilizar o app gratuito 'Open Camera' no celular para",
-            "  capturas com foco travado e sem desligamento de tela.",
-            "",
-            "GRAVAÇÃO CONTÍNUA E RENDERIZAÇÃO DE TIMELAPSE (FFMPEG):",
-            "- Caso deseje gravar streams RTSP/USB ou renderizar vídeos MP4 de Timelapse,",
-            "  certifique-se de ter o FFmpeg instalado no Windows (ou coloque ffmpeg.exe",
-            "  e ffprobe.exe nesta mesma pasta).",
-            "=============================================================================="
-          )
-          Set-Content -Path (Join-Path $portableBundleDir "LEIAME-PORTABLE.txt") -Value ($readmeLines -join "`r`n") -Encoding UTF8
-
-          # 4. Compacta a pasta portátil completa em ZIP
-          $portableZipPath = Join-Path $distDir "PrintPulse-Studio-Portable-x64.zip"
-          Compress-Archive -Path "$portableBundleDir\*" -DestinationPath $portableZipPath -Force
-
-          # 5. Gera arquivo SHA256SUMS.txt para verificação de integridade dos downloads
+          # Gera arquivo SHA256SUMS.txt para validação de integridade
           $hashLines = @()
-          Get-ChildItem -Path $distDir -File | ForEach-Object {
+          Get-ChildItem -Path $distDir -Filter "*.exe" -File | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
             $hashLines += "$hash  $($_.Name)"
           }
           Set-Content -Path (Join-Path $distDir "SHA256SUMS.txt") -Value ($hashLines -join "`n") -Encoding UTF8
 
-          Write-Host "`nArquivos prontos para distribuição em '$distDir':" -ForegroundColor Green
+          Write-Host "`nExecutável único pronto para distribuição em '$distDir':" -ForegroundColor Green
           Get-ChildItem -Path $distDir | Format-Table Name, Length, LastWriteTime -AutoSize
 
-      - name: 📤 Salvar Artefatos na Execução do GitHub Actions
+      - name: 📤 Salvar Executável nos Artefatos do GitHub Actions
         uses: actions/upload-artifact@v4
         with:
-          name: PrintPulse-Studio-Windows-Portable
+          name: PrintPulse-Studio-${{ steps.semver.outputs.tag_name }}-Portable-EXE
           path: dist-release/*
           if-no-files-found: error
           retention-days: 30
 
-      - name: 🏷️ Determinar Metadados da Release
-        id: release_meta
-        shell: pwsh
-        run: |
-          $tag = "${{ github.event.inputs.tag_name }}"
-          if ([string]::IsNullOrWhiteSpace($tag)) {
-            if ("${{ github.ref_type }}" -eq "tag") {
-              $tag = "${{ github.ref_name }}"
-            } else {
-              $tag = "v0.1.0"
-            }
-          }
-
-          $title = "${{ github.event.inputs.release_title }}"
-          if ([string]::IsNullOrWhiteSpace($title)) {
-            $title = "PrintPulse Studio $tag - Edição Portátil Windows (x64)"
-          }
-
-          "tag_name=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
-          "release_title=$title" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
-
-      - name: 🚀 Publicar Executável Portátil no GitHub Releases
+      - name: 🚀 Criar Tag & Publicar EXE Único no GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.release_meta.outputs.tag_name }}
-          name: ${{ steps.release_meta.outputs.release_title }}
+          tag_name: ${{ steps.semver.outputs.tag_name }}
+          name: ${{ steps.semver.outputs.release_title }}
           draft: false
           prerelease: ${{ github.event.inputs.prerelease == 'true' }}
           generate_release_notes: true
           files: dist-release/*
           body: |
-            ## 📦 Downloads Disponíveis (Windows 64-bits)
+            ## 🚀 PrintPulse Studio `${{ steps.semver.outputs.tag_name }}` — Executável Único (ADB Auto-Instalável Embutido)
 
+            ### 📦 Download Direto (Apenas 1 Arquivo `.EXE`)
             | Arquivo | Descrição |
             | :--- | :--- |
-            | **`PrintPulse-Studio-Portable-x64.exe`** | **Executável 100% Portátil (Arquivo Único)**: Basta baixar e abrir diretamente, sem necessidade de instalação. |
-            | **`PrintPulse-Studio-Portable-x64.zip`** | **Pacote Portátil Completo (.EXE + ADB embutido)**: Contém o executável portátil junto com o `adb.exe` oficial pré-configurado na mesma pasta para uso imediato com celular Android. |
-            | **`SHA256SUMS.txt`** | Hashes SHA-256 para validação de integridade dos binários. |
+            | **`PrintPulse-Studio-Portable-${{ steps.semver.outputs.tag_name }}-x64.exe`** | **Executável 100% Autossuficiente (Arquivo Único)**: Já traz o `adb.exe` e as DLLs oficiais do Android embutidos dentro do próprio `.exe`. Basta baixar e clicar duas vezes para usar! |
+            | **`PrintPulse-Studio-Portable-x64.exe`** | Link direto sempre com nome fixo para a versão mais recente. |
+            | **`SHA256SUMS.txt`** | Hashes SHA-256 para verificação de integridade. |
 
             ---
-            ### 🛠️ Como utilizar a versão Portable
-            1. Baixe o **`PrintPulse-Studio-Portable-x64.exe`** (ou extraia o **`PrintPulse-Studio-Portable-x64.zip`** se quiser o `adb.exe` já incluso).
-            2. Execute o aplicativo diretamente — nenhuma instalação é necessária.
+            ### ✨ Novidades & Recursos Automáticos
+            - **Zero Pastas Extras**: O executável extrai/configura automaticamente os binários do ADB (`adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`) em `%LOCALAPPDATA%\PrintPulseStudio\platform-tools` ao abrir.
+            - **Auto-Descoberta de ADB (Sem precisar olhar IP)**: Varre automaticamente conexões USB e a rede Wi-Fi local na porta `5555` para encontrar e reconectar o celular Android mesmo quando o roteador muda o IP.
+            - **Aba 2. Pré-Check**: Checklist interativo e diagnóstico pré-voo antes de iniciar a gravação da sessão.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

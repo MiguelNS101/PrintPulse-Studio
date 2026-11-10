@@ -1,4 +1,11 @@
-import { CameraConfig, AdbConfig, PrinterConfig, CloudConfig, NotificationConfig } from '../types';
+import {
+  CameraConfig,
+  AdbConfig,
+  PrinterConfig,
+  CloudConfig,
+  NotificationConfig,
+  PreCheckItem,
+} from '../types';
 
 export const STORAGE_KEYS = {
   CAMERAS: 'printpulse_cameras',
@@ -8,8 +15,76 @@ export const STORAGE_KEYS = {
   BASE_OUTPUT_DIR: 'printpulse_base_output_dir',
   CLOUD_CONFIG: 'printpulse_cloud_config',
   NOTIFICATION_CONFIG: 'printpulse_notification_config',
+  PRECHECK_ITEMS: 'printpulse_precheck_items',
   LAST_SAVED: 'printpulse_last_saved',
 } as const;
+
+export const DEFAULT_PRECHECK_ITEMS: PreCheckItem[] = [
+  {
+    id: 'chk_opencamera_lock',
+    title: 'Abrir o Open Camera e travar o Foco e a Exposição (AE/AF Lock)',
+    description: 'Evita que a foto mude de brilho ou perca o foco quando o cabeçote da impressora se mover.',
+    category: 'celular_adb',
+    checked: false,
+    required: true,
+  },
+  {
+    id: 'chk_phone_power',
+    title: 'Conectar o carregador no celular e manter a tela ligada (Sem bloqueio automático)',
+    description: 'Garante que o celular não desligue ou bloqueie a câmera durante impressões longas.',
+    category: 'celular_adb',
+    checked: false,
+    required: true,
+  },
+  {
+    id: 'chk_clean_lenses',
+    title: 'Limpar a lente do celular e das webcams com microfibra',
+    description: 'Remove marcas de dedo ou poeira de filamento para nitidez máxima no timelapse.',
+    category: 'cameras',
+    checked: false,
+    required: false,
+  },
+  {
+    id: 'chk_framing_test',
+    title: 'Fazer 1 disparo de teste para conferir o enquadramento da peça',
+    description: 'Verifique se a altura total da peça caberá no quadro do celular e da webcam.',
+    category: 'cameras',
+    checked: false,
+    required: true,
+  },
+  {
+    id: 'chk_slicer_gcode',
+    title: 'Confirmar modo Timelapse / G-Code de parada lateral no fatiador (Bambu Studio / Orca)',
+    description: 'Garante que a cabeça de impressão estacione fora da peça (ou acione o gatilho) a cada camada.',
+    category: 'gcode_gatilho',
+    checked: false,
+    required: true,
+  },
+  {
+    id: 'chk_bed_clean',
+    title: 'Limpar a mesa PEI com álcool isopropílico / detergente neutro e checar o bico',
+    description: 'Previne descolamento da peça no meio da gravação do timelapse.',
+    category: 'impressora_filamento',
+    checked: false,
+    required: true,
+  },
+  {
+    id: 'chk_filament_spool',
+    title: 'Conferir se há filamento suficiente no carretel / AMS Lite e sem nós',
+    description: 'Evita pausas inesperadas por falta de material no meio da madrugada.',
+    category: 'impressora_filamento',
+    checked: false,
+    required: true,
+  },
+  {
+    id: 'chk_studio_lighting',
+    title: 'Ligar iluminação fixa de estúdio / LED e evitar luz solar direta variável',
+    description: 'Luz constante evita o efeito de piscar (flickering) no vídeo renderizado.',
+    category: 'iluminacao_ambiente',
+    checked: false,
+    required: false,
+  },
+];
 
 export interface AppStoredConfig {
   cameras: CameraConfig[];
@@ -18,10 +93,39 @@ export interface AppStoredConfig {
   baseOutputDir?: string;
   cloudConfig?: CloudConfig;
   notificationConfig?: NotificationConfig;
+  preCheckItems?: PreCheckItem[];
   lastSavedAt?: string;
 }
 
 export class ConfigStorage {
+  public static getDefaultPreCheckItems(): PreCheckItem[] {
+    return DEFAULT_PRECHECK_ITEMS.map((item) => ({ ...item }));
+  }
+
+  public static savePreCheckItems(items: PreCheckItem[]): void {
+    try {
+      localStorage.setItem(STORAGE_KEYS.PRECHECK_ITEMS, JSON.stringify(items));
+      this.touchLastSaved();
+    } catch (e) {
+      console.warn('Falha ao salvar checklist Pré-Check:', e);
+    }
+  }
+
+  public static loadPreCheckItems(): PreCheckItem[] {
+    try {
+      const data = localStorage.getItem(STORAGE_KEYS.PRECHECK_ITEMS);
+      if (data) {
+        const parsed = JSON.parse(data);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch (e) {
+      console.warn('Falha ao carregar checklist Pré-Check:', e);
+    }
+    return this.getDefaultPreCheckItems();
+  }
+
   /**
    * Salva o IP do ADB isoladamente para garantia permanente
    */
@@ -314,3 +418,4 @@ export class ConfigStorage {
     });
   }
 }
+

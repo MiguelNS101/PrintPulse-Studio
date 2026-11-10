@@ -92,6 +92,10 @@ fn main() {
                 "printpulse_startup.log",
                 "Setup da janela Tauri concluído. Iniciando Daemon de Monitoramento em 2º plano...",
             );
+            // Garante que a pasta e os binários do ADB (embutidos ou baixados) estejam prontos logo na abertura do .EXE
+            tauri::async_runtime::spawn(async move {
+                let _ = process_utils::ensure_adb_installed().await;
+            });
             notifications::NotificationsManager::start_background_monitor(
                 app.handle().clone(),
                 setup_state.clone(),
@@ -101,6 +105,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::scan_usb_cameras,
             commands::test_rtsp_camera,
+            commands::ensure_adb_ready,
+            commands::auto_discover_adb,
             commands::test_adb_connection,
             commands::start_session,
             commands::stop_session,

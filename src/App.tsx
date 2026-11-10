@@ -6,6 +6,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Header } from './components/Header';
 import { DeviceManagerTab } from './components/DeviceManagerTab';
+import { PreCheckTab } from './components/PreCheckTab';
 import { LiveMonitoringTab } from './components/LiveMonitoringTab';
 import { TimelapseStudioTab } from './components/TimelapseStudioTab';
 import { PowerSaverModal } from './components/PowerSaverModal';
@@ -21,6 +22,7 @@ import {
   AdbPhotoEvent,
   NotificationConfig,
   DesktopNotificationEvent,
+  PreCheckItem,
 } from './types';
 import { TauriBridge } from './services/tauriBridge';
 import { ConfigStorage } from './services/storage';
@@ -72,8 +74,12 @@ const DEFAULT_NOTIFICATION_CONFIG: NotificationConfig = {
 export default function App() {
   const bridge = TauriBridge.getInstance();
 
-  // Navegação entre as 3 abas principais (inicia em dispositivos para configuração real)
-  const [activeTab, setActiveTab] = useState<'devices' | 'live' | 'studio'>('devices');
+  // Navegação entre as 4 abas principais
+  const [activeTab, setActiveTab] = useState<'devices' | 'precheck' | 'live' | 'studio'>('devices');
+
+  // Checklist de Pré-Gravação (persistido automaticamente)
+  const [preCheckItems, setPreCheckItems] = useState<PreCheckItem[]>(() => ConfigStorage.loadPreCheckItems());
+  const [autoConnectingAdb, setAutoConnectingAdb] = useState<boolean>(false);
 
   // Câmeras cadastradas pelo usuário ou detectadas (persistidas automaticamente)
   const [cameras, setCameras] = useState<CameraConfig[]>(() => ConfigStorage.loadCameras());
@@ -167,6 +173,36 @@ export default function App() {
         if (isMounted && history.length > 0) {
           setNotifications(history);
         }
+
+        // Garante que os arquivos e pastas do ADB estejam prontos e tenta auto-conectar silenciosamente na inicialização
+        await bridge.ensureAdbReady();
+        const savedAdb = ConfigStorage.loadAdbConfig(DEFAULT_ADB_CONFIG);
+        if (isMounted && savedAdb.enabled) {
+          try {
+            const res = await bridge.autoDiscoverAdb(savedAdb.wifiAddress || ConfigStorage.getLastAdbIp() || undefined);
+            if (isMounted) {
+              const isWifi = res.serial.includes(':');
+              setAdbConfig((prev) => {
+                const updated: AdbConfig = {
+                  ...prev,
+                  isConnected: true,
+                  deviceModel: res.model,
+                  serial: res.serial,
+                  batteryLevel: res.batteryLevel,
+                  connectionMode: isWifi ? 'wifi' : prev.connectionMode,
+                  wifiAddress: isWifi ? res.serial : prev.wifiAddress,
+                };
+                ConfigStorage.saveAdbConfig(updated);
+                if (isWifi) {
+                  ConfigStorage.saveAdbIp(res.serial);
+                }
+                return updated;
+              });
+            }
+          } catch {
+            // Silencioso na inicialização caso o celular ainda não esteja plugado/na rede
+          }
+        }
       } catch (e) {
         console.warn('Erro ao checar configurações do disco Tauri:', e);
       }
@@ -243,6 +279,35 @@ export default function App() {
 
     return () => clearTimeout(timer);
   }, [cameras, adbConfig, printerConfig, baseOutputDir, cloudConfig, notificationConfig]);
+
+  // Auto-Procurar e Conectar ADB com 1 clique (usado na aba Pré-Check)
+  const handleAutoConnectAdb = async () => {
+    setAutoConnectingAdb(true);
+    try {
+      const res = await bridge.autoDiscoverAdb(adbConfig.wifiAddress || ConfigStorage.getLastAdbIp() || undefined);
+      const isWifi = res.serial.includes(':');
+      const nextConfig: AdbConfig = {
+        ...adbConfig,
+        enabled: true,
+        isConnected: true,
+        deviceModel: res.model,
+        serial: res.serial,
+        batteryLevel: res.batteryLevel,
+        connectionMode: isWifi ? 'wifi' : adbConfig.connectionMode,
+        wifiAddress: isWifi ? res.serial : adbConfig.wifiAddress,
+      };
+      setAdbConfig(nextConfig);
+      ConfigStorage.saveAdbConfig(nextConfig);
+      if (isWifi) {
+        ConfigStorage.saveAdbIp(res.serial);
+      }
+    } catch (err: any) {
+      setAdbConfig((prev) => ({ ...prev, isConnected: false, deviceModel: undefined, batteryLevel: undefined }));
+      alert(`Não foi possível encontrar o celular automaticamente:\n${err.message || err}`);
+    } finally {
+      setAutoConnectingAdb(false);
+    }
+  };
 
   // Conectar e consultar impressora 3D (ativa o monitoramento em 2º plano no Rust)
   const handleConnectPrinter = async (cfg: PrinterConfig) => {
@@ -410,6 +475,10 @@ export default function App() {
         onMarkNotificationsRead={handleMarkNotificationsRead}
         onClearNotifications={handleClearNotifications}
         onTestDesktopNotification={handleTestDesktopNotification}
+        preCheckProgress={{
+          checked: preCheckItems.filter((i) => i.checked).length,
+          total: preCheckItems.length,
+        }}
       />
 
       {/* Conteúdo Principal */}
@@ -431,6 +500,23 @@ export default function App() {
             onConnectPrinter={handleConnectPrinter}
             onOpenDocsModal={() => setShowDocsModal(true)}
             lastSaved={lastSaved}
+          />
+        )}
+
+        {activeTab === 'precheck' && (
+          <PreCheckTab
+            preCheckItems={preCheckItems}
+            setPreCheckItems={setPreCheckItems}
+            cameras={cameras}
+            adbConfig={adbConfig}
+            setAdbConfig={setAdbConfig}
+            printerConfig={printerConfig}
+            baseOutputDir={baseOutputDir}
+            session={session}
+            onStartSession={handleStartSession}
+            onNavigateTab={setActiveTab}
+            onAutoConnectAdb={handleAutoConnectAdb}
+            autoConnectingAdb={autoConnectingAdb}
           />
         )}
 

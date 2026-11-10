@@ -50,6 +50,26 @@ if (-not (Test-Path "src-tauri\icons\icon.ico")) {
     node create_icons.mjs
 }
 
+# 3.2 Garantir que os arquivos do ADB estejam em src-tauri\embedded_adb para embutir direto dentro do .EXE único
+$embedAdbDir = "src-tauri\embedded_adb"
+if (-not (Test-Path "$embedAdbDir\adb.exe")) {
+    Write-Host "  -> Baixando Android Platform-Tools oficial (adb.exe + DLLs) para embutir dentro do .EXE..." -ForegroundColor Cyan
+    try {
+        New-Item -ItemType Directory -Path $embedAdbDir -Force | Out-Null
+        $adbZip = Join-Path $env:TEMP "platform-tools-latest-windows.zip"
+        $adbExtract = Join-Path $env:TEMP "printpulse-adb-extract"
+        Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $adbZip -UseBasicParsing
+        Expand-Archive -Path $adbZip -DestinationPath $adbExtract -Force
+        $ptDir = Join-Path $adbExtract "platform-tools"
+        Copy-Item -Path (Join-Path $ptDir "adb.exe") -Destination (Join-Path $embedAdbDir "adb.exe") -Force
+        Copy-Item -Path (Join-Path $ptDir "AdbWinApi.dll") -Destination (Join-Path $embedAdbDir "AdbWinApi.dll") -Force
+        Copy-Item -Path (Join-Path $ptDir "AdbWinUsbApi.dll") -Destination (Join-Path $embedAdbDir "AdbWinUsbApi.dll") -Force
+        Write-Host "  -> Binários do ADB embutidos com sucesso para compilação de .EXE único!" -ForegroundColor Green
+    } catch {
+        Write-Host "  -> [INFO] Não foi possível pré-baixar o ADB agora (o .EXE baixará automaticamente na 1ª execução)." -ForegroundColor Yellow
+    }
+}
+
 # 4. Verificar se o compilador Rust está presente
 Write-Host "`n[3/3] Preparando ambiente C++ / Windows SDK e compilando executável Rust..." -ForegroundColor Cyan
 

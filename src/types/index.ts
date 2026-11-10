@@ -237,3 +237,21 @@ export interface DesktopNotificationEvent {
   read: boolean;
 }
 
+export type PreCheckCategory =
+  | 'celular_adb'
+  | 'cameras'
+  | 'impressora_filamento'
+  | 'iluminacao_ambiente'
+  | 'gcode_gatilho'
+  | 'personalizado';
+
+export interface PreCheckItem {
+  id: string;
+  title: string;
+  description?: string;
+  category: PreCheckCategory;
+  checked: boolean;
+  required: boolean;
+}
+
+

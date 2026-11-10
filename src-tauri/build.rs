@@ -4,6 +4,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(has_embedded_adb)");
+    let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+    let embedded_dir = Path::new(&manifest_dir).join("embedded_adb");
+    if embedded_dir.join("adb.exe").is_file()
+        && embedded_dir.join("AdbWinApi.dll").is_file()
+        && embedded_dir.join("AdbWinUsbApi.dll").is_file()
+    {
+        println!("cargo:rustc-cfg=has_embedded_adb");
+        println!("cargo:rerun-if-changed=embedded_adb/adb.exe");
+        println!("cargo:rerun-if-changed=embedded_adb/AdbWinApi.dll");
+        println!("cargo:rerun-if-changed=embedded_adb/AdbWinUsbApi.dll");
+    }
+
     #[cfg(target_os = "windows")]
     configure_windows_rc_environment();
 

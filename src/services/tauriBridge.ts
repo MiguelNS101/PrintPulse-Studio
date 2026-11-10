@@ -540,6 +540,73 @@ export class TauriBridge {
     return 'URL RTSP formatada corretamente.';
   }
 
+  // Garantir que o motor ADB (adb.exe + DLLs) esteja instalado automaticamente no PC
+  public async ensureAdbReady(): Promise<string> {
+    if (isTauriEnvironment()) {
+      try {
+        const adbPath = await invokeTauri<string>('ensure_adb_ready');
+        this.addLog('success', 'adb', `Motor ADB nativo pronto em: ${adbPath}`);
+        return adbPath;
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        this.addLog('error', 'adb', `Falha ao configurar motor ADB automaticamente: ${msg}`);
+        throw new Error(msg);
+      }
+    }
+    return 'Motor ADB Integrado (Simulação Web)';
+  }
+
+  // Procurar e conectar automaticamente ao celular via USB ou varredura inteligente de rede Wi-Fi (sem precisar digitar IP)
+  public async autoDiscoverAdb(wifiHint?: string): Promise<{
+    serial: string;
+    model: string;
+    isConnected: boolean;
+    batteryLevel?: number;
+  }> {
+    this.addLog(
+      'info',
+      'adb',
+      'Buscando celular Android automaticamente (USB + Varredura de Rede Wi-Fi porta 5555)...'
+    );
+
+    if (isTauriEnvironment()) {
+      try {
+        const res = await invokeTauri<{
+          serial: string;
+          model: string;
+          isConnected: boolean;
+          batteryLevel?: number;
+        }>('auto_discover_adb', {
+          wifiHint: wifiHint || null,
+          wifi_hint: wifiHint || null,
+        });
+        this.addLog(
+          'success',
+          'adb',
+          `Celular localizado e conectado automaticamente: ${res.model} (${res.serial})`
+        );
+        return res;
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        this.addLog('error', 'adb', `Auto-descoberta ADB: ${msg}`);
+        throw new Error(msg);
+      }
+    }
+
+    const simulated = {
+      serial: wifiHint?.trim() || '192.168.1.108:5555',
+      model: 'Android (Auto-Descoberto na Rede)',
+      isConnected: true,
+      batteryLevel: 92,
+    };
+    this.addLog(
+      'success',
+      'adb',
+      `Celular localizado automaticamente: ${simulated.model} (${simulated.serial})`
+    );
+    return simulated;
+  }
+
   // Testar conexão ADB real
   public async testAdbConnection(wifiAddr?: string): Promise<{
     serial: string;
