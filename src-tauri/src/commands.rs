@@ -744,9 +744,7 @@ pub async fn start_camera_preview(
         let pid = existing.id();
         let _ = existing.kill().await;
         let _ = existing.wait().await;
-        if let Some(p) = pid {
-            crate::process_utils::unregister_child_pid(p);
-        }
+        crate::process_utils::unregister_child_pid(pid);
     }
 
     match CameraManager::start_rtsp_preview_worker(app, (*state).clone(), camera_id.clone(), source) {
@@ -772,9 +770,7 @@ pub async fn stop_camera_preview(
         let pid = child.id();
         let _ = child.kill().await;
         let _ = child.wait().await;
-        if let Some(p) = pid {
-            crate::process_utils::unregister_child_pid(p);
-        }
+        crate::process_utils::unregister_child_pid(pid);
         Ok("Preview RTSP finalizado".into())
     } else {
         Ok("Nenhum preview ativo para essa câmera".into())

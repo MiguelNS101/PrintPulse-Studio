@@ -301,19 +301,17 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                     {
                         let mut procs = state.processes.lock().await;
                         for (cam_id, child) in procs.continuous_video_processes.iter_mut() {
+                            let pid = child.id();
                             if let Ok(Some(exit_status)) = child.try_wait() {
-                                exited_ids.push(cam_id.clone());
+                                exited_ids.push((cam_id.clone(), pid));
                                 if !exit_status.success() {
                                     crashed_cameras.push((cam_id.clone(), exit_status.to_string()));
                                 }
                             }
                         }
-                        for dead_id in exited_ids {
-                            if let Some(child) = procs.continuous_video_processes.remove(&dead_id) {
-                                if let Some(pid) = child.id() {
-                                    crate::process_utils::unregister_child_pid(pid);
-                                }
-                            }
+                        for (dead_id, pid) in exited_ids {
+                            procs.continuous_video_processes.remove(&dead_id);
+                            crate::process_utils::unregister_child_pid(pid);
                         }
                     }
 
