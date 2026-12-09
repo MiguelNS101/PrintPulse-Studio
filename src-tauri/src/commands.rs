@@ -76,15 +76,19 @@ pub async fn test_adb_connection(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     wifi_address: Option<String>,
+    set_as_primary: Option<bool>,
 ) -> Result<AdbDeviceInfo, String> {
-    let dev = AdbManager::test_connection(wifi_address.as_deref()).await?;
-    *state.adb_active_serial.write().await = Some(dev.serial.clone());
+    let is_primary = set_as_primary.unwrap_or(true);
+    let dev = AdbManager::test_connection(wifi_address.as_deref(), is_primary).await?;
+    if is_primary {
+        *state.adb_active_serial.write().await = Some(dev.serial.clone());
 
-    // Se o worker não estiver rodando, inicia automaticamente
-    let procs = state.processes.lock().await;
-    if !procs.adb_task_running.load(Ordering::SeqCst) {
-        procs.adb_task_running.store(true, Ordering::SeqCst);
-        AdbManager::start_polling_worker(app.clone(), (*state).clone());
+        // Se o worker não estiver rodando, inicia automaticamente
+        let procs = state.processes.lock().await;
+        if !procs.adb_task_running.load(Ordering::SeqCst) {
+            procs.adb_task_running.store(true, Ordering::SeqCst);
+            AdbManager::start_polling_worker(app.clone(), (*state).clone());
+        }
     }
 
     Ok(dev)
@@ -382,10 +386,14 @@ pub async fn trigger_manual_snapshot(
     }
 
     let idx = state.snapshot_counter.fetch_add(1, Ordering::SeqCst) + 1;
-    let session_guard = state.current_session.read().await;
+    // Clona apenas o caminho da sessão e solta o RwLock imediatamente para não bloquear stop_session / delete_project
+    let session_path_opt = {
+        let session_guard = state.current_session.read().await;
+        session_guard.as_ref().map(|s| s.session_path.clone())
+    };
     
-    if let Some(session) = &*session_guard {
-        let session_dir = FfmpegManager::resolve_path(&session.session_path);
+    if let Some(session_path) = session_path_opt {
+        let session_dir = FfmpegManager::resolve_path(&session_path);
         let timestamp_str = Local::now().format("%Y%m%d_%H%M%S%.3f").to_string();
 
         // 1. Disparo de celular principal e celulares extras via ADB em paralelo
@@ -410,11 +418,12 @@ pub async fn trigger_manual_snapshot(
                 }
             }
 
-            // Dispara e coleta fotos dos celulares secundários habilitados
+            // Dispara e coleta fotos dos celulares secundários habilitados (evitando duplicar o celular principal)
             for extra_dev in adb_conf.devices {
-                if extra_dev.enabled {
+                if extra_dev.enabled && extra_dev.sync_shutter_on_trigger {
                     let app_extra = app_adb.clone();
                     let s_dir_extra = s_dir_adb.clone();
+                    let primary_serial_clone = serial.clone();
                     tauri::async_runtime::spawn(async move {
                         let target_serial = extra_dev
                             .serial
@@ -424,6 +433,11 @@ pub async fn trigger_manual_snapshot(
                                 let w = extra_dev.wifi_address.trim();
                                 if !w.is_empty() { Some(w) } else { None }
                             });
+                        if let (Some(ts), Some(ps)) = (target_serial, primary_serial_clone.as_deref()) {
+                            if ts == ps {
+                                return;
+                            }
+                        }
                         if let Some(serial_str) = target_serial {
                             let _ = AdbManager::trigger_shutter(Some(serial_str)).await;
                             tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
@@ -609,9 +623,10 @@ pub async fn list_session_photos(session_path: String) -> Result<Vec<SessionPhot
                                         .unwrap_or(0);
 
                                     // Para os primeiros 8 frames leves, gera preview em base64 direto (os demais são carregados sob demanda)
+                                    let mime = if ext_lower == "png" { "image/png" } else { "image/jpeg" };
                                     let preview_url = if items.len() < 8 && size > 0 && size < 600_000 {
                                         tokio::fs::read(&fpath).await.ok().map(|b| {
-                                            format!("data:image/jpeg;base64,{}", base64::prelude::BASE64_STANDARD.encode(&b))
+                                            format!("data:{};base64,{}", mime, base64::prelude::BASE64_STANDARD.encode(&b))
                                         })
                                     } else {
                                         None
@@ -726,7 +741,12 @@ pub async fn start_camera_preview(
         }
     }
     if let Some(mut existing) = procs.preview_processes.remove(&camera_id) {
+        let pid = existing.id();
         let _ = existing.kill().await;
+        let _ = existing.wait().await;
+        if let Some(p) = pid {
+            crate::process_utils::unregister_child_pid(p);
+        }
     }
 
     match CameraManager::start_rtsp_preview_worker(app, (*state).clone(), camera_id.clone(), source) {
@@ -749,7 +769,12 @@ pub async fn stop_camera_preview(
     }
     let mut procs = state.processes.lock().await;
     if let Some(mut child) = procs.preview_processes.remove(&camera_id) {
+        let pid = child.id();
         let _ = child.kill().await;
+        let _ = child.wait().await;
+        if let Some(p) = pid {
+            crate::process_utils::unregister_child_pid(p);
+        }
         Ok("Preview RTSP finalizado".into())
     } else {
         Ok("Nenhum preview ativo para essa câmera".into())
@@ -930,6 +955,13 @@ pub async fn list_projects(state: State<'_, Arc<AppState>>) -> Result<Vec<Projec
         let path = entry.path();
         if path.is_dir() {
             let folder_name = entry.file_name().to_string_lossy().to_string();
+            // Ignora pastas internas do sistema, pastas ocultas, lixeira segura e pasta de fotos de teste
+            if folder_name.starts_with('_')
+                || folder_name.starts_with('.')
+                || folder_name.eq_ignore_ascii_case("fotos_teste_celular")
+            {
+                continue;
+            }
             let mut total_photos = 0u32;
             let mut camera_folders = Vec::new();
             let mut rendered_videos = Vec::new();
@@ -1068,7 +1100,8 @@ pub async fn open_folder_in_os(folder_path: String) -> Result<String, String> {
     Ok("Pasta aberta no sistema operacional".into())
 }
 
-/// Exclui um projeto/sessão do disco liberando antes quaisquer processos ou handles abertos
+/// Move um projeto/sessão com segurança para a Lixeira do Windows (ou pasta _Lixeira_Projetos)
+/// liberando antes quaisquer processos ou handles abertos — nunca apaga permanentemente por acidente
 #[tauri::command]
 pub async fn delete_project(
     state: State<'_, Arc<AppState>>,
@@ -1077,6 +1110,16 @@ pub async fn delete_project(
     let target_dir = FfmpegManager::resolve_path(&project_path);
     if !target_dir.exists() {
         return Ok("A pasta do projeto já foi removida.".into());
+    }
+
+    // Proteção contra exclusão acidental de diretórios raiz ou da própria pasta base de projetos
+    if target_dir.parent().is_none() {
+        return Err("Operação bloqueada por segurança: não é permitido excluir um diretório raiz.".into());
+    }
+    let raw_base = state.base_output_dir.read().await.to_string_lossy().to_string();
+    let base_dir = FfmpegManager::resolve_path(&raw_base);
+    if target_dir == base_dir {
+        return Err("Operação bloqueada por segurança: não é permitido excluir a pasta raiz de projetos.".into());
     }
 
     // Se a sessão a ser excluída for a sessão atual, encerra os subprocessos de gravação primeiro
@@ -1094,22 +1137,81 @@ pub async fn delete_project(
         *state.current_session.write().await = None;
     }
 
-    // Tenta remover o diretório; caso o Windows ainda esteja liberando algum handle do Explorer/WebView2, faz retry
+    let orig_name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("projeto")
+        .to_string();
+
+    // 1. No Windows, envia com segurança para a Lixeira do Windows (Recycle Bin) via Shell API (.NET VisualBasic)
+    #[cfg(target_os = "windows")]
+    {
+        let escaped = target_dir.to_string_lossy().replace('\'', "''");
+        let ps_script = format!(
+            "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{}', 'OnlyErrorDialogs', 'SendToRecycleBin')",
+            escaped
+        );
+        for attempt in 0..3 {
+            let out = crate::process_utils::create_async_command("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &ps_script,
+                ])
+                .output()
+                .await;
+
+            if let Ok(res) = out {
+                if res.status.success() || !target_dir.exists() {
+                    return Ok(format!(
+                        "Projeto '{}' movido com segurança para a Lixeira do Windows (restaurável a qualquer momento).",
+                        orig_name
+                    ));
+                }
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+    }
+
+    // 2. Fallback seguro (Linux/macOS ou se a Lixeira do Windows estiver desativada/em unidade de rede):
+    //    move para uma pasta interna '_Lixeira_Projetos' em vez de apagar permanentemente
+    let trash_root = target_dir
+        .parent()
+        .map(|p| p.join("_Lixeira_Projetos"))
+        .unwrap_or_else(|| base_dir.join("_Lixeira_Projetos"));
+    let _ = tokio::fs::create_dir_all(&trash_root).await;
+
+    let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let trash_dest = trash_root.join(format!("{}_{}", orig_name, stamp));
+
     for attempt in 0..4 {
-        match tokio::fs::remove_dir_all(&target_dir).await {
+        match tokio::fs::rename(&target_dir, &trash_dest).await {
             Ok(()) => {
-                return Ok(format!("Projeto '{}' excluído com sucesso.", target_dir.display()));
+                return Ok(format!(
+                    "Projeto '{}' movido com segurança para a lixeira interna '{}'.",
+                    orig_name,
+                    trash_dest.display()
+                ));
             }
             Err(e) => {
                 if attempt == 3 {
-                    return Err(format!("Não foi possível excluir a pasta {}: {}", target_dir.display(), e));
+                    return Err(format!(
+                        "Não foi possível mover a pasta {} para a lixeira (verifique se algum vídeo está aberto em outro programa): {}",
+                        target_dir.display(),
+                        e
+                    ));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         }
     }
 
-    Ok("Projeto excluído.".into())
+    Ok("Projeto movido para a lixeira.".into())
 }
 
 /// Abre o seletor nativo de pastas do sistema operacional para escolher onde salvar todos os projetos e timelapses

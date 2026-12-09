@@ -40,6 +40,7 @@ import { ConfigStorage } from '../services/storage';
 interface LiveMonitoringTabProps {
   cameras: CameraConfig[];
   adbConfig: AdbConfig;
+  setAdbConfig?: React.Dispatch<React.SetStateAction<AdbConfig>>;
   session: SessionMetadata | null;
   onStartSession: () => void;
   onStopSession: () => void;
@@ -52,6 +53,7 @@ interface LiveMonitoringTabProps {
 export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
   cameras,
   adbConfig,
+  setAdbConfig,
   session,
   onStartSession,
   onStopSession,
@@ -82,7 +84,11 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
     const clean = adbIpInput.trim();
     if (clean) {
       ConfigStorage.saveAdbIp(clean);
-      ConfigStorage.saveAdbConfig({ ...adbConfig, wifiAddress: clean });
+      const next = { ...adbConfig, wifiAddress: clean };
+      ConfigStorage.saveAdbConfig(next);
+      if (setAdbConfig) {
+        setAdbConfig((prev) => ({ ...prev, wifiAddress: clean }));
+      }
     }
     setIpSavedAlert(true);
     setTimeout(() => setIpSavedAlert(false), 2500);
@@ -212,34 +218,50 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
     };
   }, [rtspKey]);
 
-  // Inicializa streams reais de webcam para câmeras USB conectadas
+  // Inicializa streams reais de webcam para câmeras USB conectadas (com chave estável e limpeza contra vazamento)
+  const usbCameras = cameras.filter((cam) => cam.enabled && cam.cameraType === 'usb');
+  const usbKey = usbCameras.map((c) => `${c.id}:${c.source}`).join('|');
+
   useEffect(() => {
-    cameras.forEach(async (cam) => {
-      if (cam.enabled && cam.cameraType === 'usb' && typeof navigator !== 'undefined' && navigator.mediaDevices) {
-        try {
-          const stream = await navigator.mediaDevices.getUserMedia({
-            video: cam.id ? { deviceId: { exact: cam.id } } : true,
-            audio: false,
-          });
-          const el = videoRefs.current[cam.id];
-          if (el) {
-            el.srcObject = stream;
-            el.play().catch(() => {});
-          }
-        } catch (e) {
-          // Permissão não concedida ou dispositivo ocupado
+    if (usbCameras.length === 0 || typeof navigator === 'undefined' || !navigator.mediaDevices) {
+      return;
+    }
+
+    let cancelled = false;
+    const activeStreams: MediaStream[] = [];
+
+    usbCameras.forEach(async (cam) => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: cam.id ? { deviceId: { exact: cam.id } } : true,
+          audio: false,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
         }
+        activeStreams.push(stream);
+        const el = videoRefs.current[cam.id];
+        if (el) {
+          el.srcObject = stream;
+          el.play().catch(() => {});
+        }
+      } catch {
+        // Permissão não concedida ou dispositivo ocupado
       }
     });
 
     return () => {
+      cancelled = true;
+      activeStreams.forEach((s) => s.getTracks().forEach((t) => t.stop()));
       Object.values(videoRefs.current).forEach((el) => {
         if (el && el.srcObject) {
           (el.srcObject as MediaStream).getTracks().forEach((t) => t.stop());
+          el.srcObject = null;
         }
       });
     };
-  }, [cameras]);
+  }, [usbKey]);
 
   const activeCameras = cameras.filter((c) => c.enabled);
 
@@ -501,18 +523,33 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
                 onClick={async () => {
                   try {
                     const res = await bridge.autoDiscoverAdb(adbIpInput || undefined);
-                    if (res.serial.includes(':')) {
+                    const isWifi = res.serial.includes(':');
+                    if (isWifi) {
                       setAdbIpInput(res.serial);
                       ConfigStorage.saveAdbIp(res.serial);
-                      ConfigStorage.saveAdbConfig({
-                        ...adbConfig,
+                    }
+                    const nextCfg: AdbConfig = {
+                      ...adbConfig,
+                      enabled: true,
+                      isConnected: true,
+                      deviceModel: res.model,
+                      serial: res.serial,
+                      batteryLevel: res.batteryLevel,
+                      connectionMode: isWifi ? 'wifi' : adbConfig.connectionMode,
+                      wifiAddress: isWifi ? res.serial : adbConfig.wifiAddress,
+                    };
+                    ConfigStorage.saveAdbConfig(nextCfg);
+                    if (setAdbConfig) {
+                      setAdbConfig((prev) => ({
+                        ...prev,
+                        enabled: true,
                         isConnected: true,
                         deviceModel: res.model,
                         serial: res.serial,
                         batteryLevel: res.batteryLevel,
-                        connectionMode: 'wifi',
-                        wifiAddress: res.serial,
-                      });
+                        connectionMode: isWifi ? 'wifi' : prev.connectionMode,
+                        wifiAddress: isWifi ? res.serial : prev.wifiAddress,
+                      }));
                     }
                     alert(`Celular encontrado e conectado automaticamente!\nAparelho: ${res.model} (${res.serial})`);
                   } catch (e: any) {
@@ -528,10 +565,21 @@ export const LiveMonitoringTab: React.FC<LiveMonitoringTabProps> = ({
                 onClick={async () => {
                   handleSaveAdbIp();
                   try {
-                    const res = await bridge.testAdbConnection(adbIpInput || undefined);
-                    if (res.serial.includes(':')) {
+                    const res = await bridge.testAdbConnection(adbIpInput || undefined, true);
+                    const isWifi = res.serial.includes(':');
+                    if (isWifi) {
                       setAdbIpInput(res.serial);
                       ConfigStorage.saveAdbIp(res.serial);
+                    }
+                    if (setAdbConfig) {
+                      setAdbConfig((prev) => ({
+                        ...prev,
+                        isConnected: true,
+                        deviceModel: res.model,
+                        serial: res.serial,
+                        batteryLevel: res.batteryLevel,
+                        wifiAddress: isWifi ? res.serial : prev.wifiAddress,
+                      }));
                     }
                     alert(`Conectado com sucesso ao aparelho: ${res.model} (${res.serial})`);
                   } catch (e: any) {

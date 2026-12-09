@@ -232,17 +232,23 @@ export class TauriBridge {
   }
 
   public subscribeRenderProgress(callback: (event: RenderProgressEvent) => void): () => void {
+    let isCancelled = false;
     let unlistenProgress: (() => void) | null = null;
     if (isTauriEnvironment()) {
       listenTauri<RenderProgressEvent>('timelapse-render-progress', (payload) => {
-        if (payload) {
+        if (!isCancelled && payload) {
           callback(payload);
         }
       }).then((unlisten) => {
-        unlistenProgress = unlisten;
+        if (isCancelled) {
+          unlisten();
+        } else {
+          unlistenProgress = unlisten;
+        }
       });
     }
     return () => {
+      isCancelled = true;
       if (unlistenProgress) unlistenProgress();
     };
   }
@@ -261,6 +267,9 @@ export class TauriBridge {
       const gain = ctx.createGain();
       osc.connect(gain);
       gain.connect(ctx.destination);
+      osc.onended = () => {
+        ctx.close().catch(() => {});
+      };
 
       if (level === 'error') {
         osc.type = 'sawtooth';
@@ -297,11 +306,12 @@ export class TauriBridge {
     getSoundEnabled?: () => boolean
   ): () => void {
     this.notificationListeners.push(callback);
+    let isCancelled = false;
     let unlistenNotif: (() => void) | null = null;
 
     if (isTauriEnvironment()) {
       listenTauri<DesktopNotificationEvent>('desktop-notification', (payload) => {
-        if (payload) {
+        if (!isCancelled && payload) {
           this.addLog(
             payload.level === 'error' ? 'error' : payload.level === 'warn' ? 'warn' : 'success',
             payload.category.includes('adb')
@@ -319,28 +329,39 @@ export class TauriBridge {
           callback(payload);
         }
       }).then((unlisten) => {
-        unlistenNotif = unlisten;
+        if (isCancelled) {
+          unlisten();
+        } else {
+          unlistenNotif = unlisten;
+        }
       });
     }
 
     return () => {
+      isCancelled = true;
       this.notificationListeners = this.notificationListeners.filter((cb) => cb !== callback);
       if (unlistenNotif) unlistenNotif();
     };
   }
 
   public subscribePrinterTelemetry(callback: (telemetry: PrinterTelemetry) => void): () => void {
+    let isCancelled = false;
     let unlistenPrinter: (() => void) | null = null;
     if (isTauriEnvironment()) {
       listenTauri<PrinterTelemetry>('printer-telemetry-update', (payload) => {
-        if (payload) {
+        if (!isCancelled && payload) {
           callback(payload);
         }
       }).then((unlisten) => {
-        unlistenPrinter = unlisten;
+        if (isCancelled) {
+          unlisten();
+        } else {
+          unlistenPrinter = unlisten;
+        }
       });
     }
     return () => {
+      isCancelled = true;
       if (unlistenPrinter) unlistenPrinter();
     };
   }
@@ -351,19 +372,25 @@ export class TauriBridge {
     }
     this.frameListeners[cameraId].push(callback);
 
+    let isCancelled = false;
     let activeUnlisten: (() => void) | null = null;
 
     if (isTauriEnvironment()) {
       listenTauri<string>(`rtsp-frame-${cameraId}`, (payload) => {
-        if (payload) {
+        if (!isCancelled && payload) {
           callback(payload);
         }
       }).then((unlisten) => {
-        activeUnlisten = unlisten;
+        if (isCancelled) {
+          unlisten();
+        } else {
+          activeUnlisten = unlisten;
+        }
       });
     }
 
     return () => {
+      isCancelled = true;
       if (this.frameListeners[cameraId]) {
         this.frameListeners[cameraId] = this.frameListeners[cameraId].filter((cb) => cb !== callback);
       }
@@ -374,18 +401,24 @@ export class TauriBridge {
   }
 
   public subscribeCameraError(cameraId: string, callback: (error: string) => void) {
+    let isCancelled = false;
     let activeUnlisten: (() => void) | null = null;
     if (isTauriEnvironment()) {
       listenTauri<string>(`rtsp-error-${cameraId}`, (payload) => {
-        if (payload) {
+        if (!isCancelled && payload) {
           this.addLog('error', 'camera', `[RTSP ${cameraId}] ${payload}`);
           callback(payload);
         }
       }).then((unlisten) => {
-        activeUnlisten = unlisten;
+        if (isCancelled) {
+          unlisten();
+        } else {
+          activeUnlisten = unlisten;
+        }
       });
     }
     return () => {
+      isCancelled = true;
       if (activeUnlisten) activeUnlisten();
     };
   }
@@ -670,7 +703,7 @@ export class TauriBridge {
   }
 
   // Testar conexão ADB real
-  public async testAdbConnection(wifiAddr?: string): Promise<{
+  public async testAdbConnection(wifiAddr?: string, setAsPrimary: boolean = true): Promise<{
     serial: string;
     model: string;
     isConnected: boolean;
@@ -688,12 +721,14 @@ export class TauriBridge {
         }>('test_adb_connection', {
           wifiAddress: wifiAddr || null,
           wifi_address: wifiAddr || null,
+          setAsPrimary,
+          set_as_primary: setAsPrimary,
         });
         this.addLog('success', 'adb', `Dispositivo Android conectado via ADB: ${res.model} (${res.serial})`);
         return res;
       } catch (err: any) {
         this.addLog('error', 'adb', `Falha no ADB nativo: ${err}`);
-        throw new Error(err);
+        throw new Error(err?.message || String(err));
       }
     }
 
@@ -829,12 +864,13 @@ export class TauriBridge {
   public async startSession(
     cameras: CameraConfig[],
     baseDir: string,
-    powerSaving: boolean
+    powerSaving: boolean,
+    adbEnabled: boolean = true
   ): Promise<SessionMetadata> {
     const activeCams = cameras.filter((c) => c.enabled);
-    if (activeCams.length === 0) {
-      this.addLog('error', 'session', 'Não é possível iniciar a sessão: nenhuma câmera está cadastrada ou habilitada.');
-      throw new Error('Nenhuma câmera habilitada para a sessão.');
+    if (activeCams.length === 0 && !adbEnabled) {
+      this.addLog('error', 'session', 'Não é possível iniciar a sessão: nenhuma câmera ou celular ADB está habilitado.');
+      throw new Error('Nenhuma câmera ou celular ADB habilitado para a sessão.');
     }
 
     if (isTauriEnvironment()) {
@@ -1205,7 +1241,7 @@ export class TauriBridge {
     const normalizeFolder = (p: any): string => {
       const raw = p?.cameraId || 'celular_adb';
       if (raw === 'celular' || raw === 'celular_adb' || raw === 'fotos_celular') return 'fotos_celular';
-      return raw.starts_with('fotos_') ? raw : `fotos_${raw}`;
+      return raw.startsWith('fotos_') ? raw : `fotos_${raw}`;
     };
 
     const groupedByFolder: Record<string, (AdbPhotoEvent | SessionPhotoItem)[]> = {};
@@ -1707,6 +1743,16 @@ export class TauriBridge {
           wifiAddress: adbConfig.wifiAddress,
           remotePath: adbConfig.remotePath,
           pollIntervalMs: adbConfig.pollIntervalMs,
+          devices: (adbConfig.devices || []).map((d) => ({
+            id: d.id,
+            name: d.name,
+            enabled: !!d.enabled,
+            connectionMode: d.connectionMode || 'wifi',
+            wifiAddress: d.wifiAddress || '',
+            serial: d.serial || null,
+            remotePath: d.remotePath || '/sdcard/DCIM/Camera',
+            syncShutterOnTrigger: true,
+          })),
         };
 
         const res = await invokeTauri<string>('save_app_config', {
@@ -1779,12 +1825,23 @@ export class TauriBridge {
 
         const adb = res.adbConfig || (res as any).adb_config;
         if (adb) {
+          const rawDevices = Array.isArray(adb.devices) ? adb.devices : [];
           result.adbConfig = {
             enabled: adb.enabled !== false,
             connectionMode: adb.connectionMode || adb.connection_mode || 'usb',
             wifiAddress: adb.wifiAddress || adb.wifi_address || '',
             remotePath: adb.remotePath || adb.remote_path || '/sdcard/DCIM/Camera',
             pollIntervalMs: adb.pollIntervalMs || adb.poll_interval_ms || 250,
+            devices: rawDevices.map((d: any) => ({
+              id: d.id || `celular_${Math.random().toString(36).slice(2, 6)}`,
+              name: d.name || 'Celular Extra',
+              enabled: d.enabled !== false,
+              connectionMode: d.connectionMode || d.connection_mode || 'wifi',
+              wifiAddress: d.wifiAddress || d.wifi_address || '',
+              serial: d.serial || undefined,
+              remotePath: d.remotePath || d.remote_path || '/sdcard/DCIM/Camera',
+              isConnected: false,
+            })),
           };
         }
 

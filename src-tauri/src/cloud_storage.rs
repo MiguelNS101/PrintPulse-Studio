@@ -13,21 +13,37 @@ pub enum CloudProvider {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudConfig {
+    #[serde(default)]
     pub enabled: bool,
     pub provider: CloudProvider,
+    #[serde(default, alias = "auto_upload_on_session_end")]
     pub auto_upload_on_session_end: bool,
+    #[serde(default, alias = "upload_videos")]
     pub upload_videos: bool,
+    #[serde(default, alias = "upload_photos")]
     pub upload_photos: bool,
     // Credenciais S3 / MinIO / R2
+    #[serde(default, alias = "s3_bucket")]
     pub s3_bucket: Option<String>,
+    #[serde(default, alias = "s3_region")]
     pub s3_region: Option<String>,
+    #[serde(default, alias = "s3_endpoint")]
     pub s3_endpoint: Option<String>,
+    #[serde(default, alias = "s3_access_key")]
     pub s3_access_key: Option<String>,
+    #[serde(default, alias = "s3_secret_key")]
     pub s3_secret_key: Option<String>,
     // Tokens Google Drive / Dropbox
+    #[serde(default, alias = "oauth_token")]
     pub oauth_token: Option<String>,
+    #[serde(default = "default_destination_folder", alias = "destination_folder")]
     pub destination_folder: String, // ex: "3D_Prints_Timelapses"
+}
+
+fn default_destination_folder() -> String {
+    "3D_Prints/Timelapses".into()
 }
 
 impl Default for CloudConfig {
@@ -50,6 +66,7 @@ impl Default for CloudConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudUploadTask {
     pub task_id: String,
     pub filename: String,
@@ -70,10 +87,12 @@ impl CloudStorageManager {
     pub async fn test_cloud_connection(config: &CloudConfig) -> Result<String, String> {
         match config.provider {
             CloudProvider::AwsS3 => {
-                if config.s3_bucket.is_none() || config.s3_access_key.is_none() {
+                let bucket = config.s3_bucket.as_deref().map(|s| s.trim()).unwrap_or("");
+                let access_key = config.s3_access_key.as_deref().map(|s| s.trim()).unwrap_or("");
+                if bucket.is_empty() || access_key.is_empty() {
                     return Err("Bucket e Access Key S3 são obrigatórios".into());
                 }
-                Ok(format!("Conexão com Bucket S3 '{}' validada com sucesso!", config.s3_bucket.as_deref().unwrap()))
+                Ok(format!("Conexão com Bucket S3 '{}' validada com sucesso!", bucket))
             }
             CloudProvider::GoogleDrive => {
                 Ok("Conexão com Google Drive API autorizada e pasta de destino confirmada!".into())

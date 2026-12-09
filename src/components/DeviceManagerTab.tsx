@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Camera,
   Smartphone,
@@ -97,7 +97,25 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
   const [testingExtraPhoneId, setTestingExtraPhoneId] = useState<string | null>(null);
   const [testingExtraPhotoId, setTestingExtraPhotoId] = useState<string | null>(null);
   const [activeWebcamPreview, setActiveWebcamPreview] = useState<boolean>(false);
-  const [videoElementRef, setVideoElementRef] = useState<HTMLVideoElement | null>(null);
+  const webcamVideoRef = useRef<HTMLVideoElement | null>(null);
+  const webcamStreamRef = useRef<MediaStream | null>(null);
+
+  // Anexa o stream real ao elemento <video> quando ele montar e libera a câmera ao desmontar a aba
+  useEffect(() => {
+    if (activeWebcamPreview && webcamVideoRef.current && webcamStreamRef.current) {
+      webcamVideoRef.current.srcObject = webcamStreamRef.current;
+      webcamVideoRef.current.play().catch(() => {});
+    }
+  }, [activeWebcamPreview]);
+
+  useEffect(() => {
+    return () => {
+      if (webcamStreamRef.current) {
+        webcamStreamRef.current.getTracks().forEach((track) => track.stop());
+        webcamStreamRef.current = null;
+      }
+    };
+  }, []);
 
   // Ação de salvamento manual explícito com confirmação visual
   const handleManualSave = async () => {
@@ -278,22 +296,19 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
   // Teste com a Webcam Real do Usuário no Navegador
   const toggleRealWebcam = async () => {
     if (activeWebcamPreview) {
-      if (videoElementRef && videoElementRef.srcObject) {
-        const stream = videoElementRef.srcObject as MediaStream;
-        stream.getTracks().forEach((track) => track.stop());
-        videoElementRef.srcObject = null;
+      if (webcamStreamRef.current) {
+        webcamStreamRef.current.getTracks().forEach((track) => track.stop());
+        webcamStreamRef.current = null;
+      }
+      if (webcamVideoRef.current) {
+        webcamVideoRef.current.srcObject = null;
       }
       setActiveWebcamPreview(false);
     } else {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        webcamStreamRef.current = stream;
         setActiveWebcamPreview(true);
-        setTimeout(() => {
-          if (videoElementRef) {
-            videoElementRef.srcObject = stream;
-            videoElementRef.play();
-          }
-        }, 150);
         bridge.addLog('success', 'camera', 'Feed de câmera USB física iniciado com sucesso.');
       } catch (err: any) {
         alert('Falha ao acessar câmera física: ' + (err.message || 'Permissão negada ou nenhum hardware conectado.'));
@@ -512,12 +527,12 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
     ConfigStorage.saveAdbConfig(nextConfig);
   };
 
-  // Testar conexão de um celular extra específico
+  // Testar conexão de um celular extra específico (sem sobrescrever o celular principal)
   const handleTestExtraAdbPhone = async (dev: AdbDeviceTarget) => {
     setTestingExtraPhoneId(dev.id);
     try {
       const target = dev.connectionMode === 'wifi' ? dev.wifiAddress : dev.serial;
-      const res = await bridge.testAdbConnection(target || undefined);
+      const res = await bridge.testAdbConnection(target || undefined, false);
       const isWifi = res.serial.includes(':');
       handleUpdateExtraAdbPhone(dev.id, {
         isConnected: true,
@@ -636,8 +651,11 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
   };
 
   const continuousVideoCount = cameras.filter((c) => c.enabled && c.recordContinuousVideo && !c.liveViewOnly).length;
+  const extraAdbCount = (adbConfig.devices || []).filter((d) => d.enabled).length;
   const timelapsePhotoCount =
-    cameras.filter((c) => c.enabled && c.captureTimelapsePhoto && !c.liveViewOnly).length + (adbConfig.isConnected ? 1 : 0);
+    cameras.filter((c) => c.enabled && c.captureTimelapsePhoto && !c.liveViewOnly).length +
+    (adbConfig.enabled ? 1 : 0) +
+    extraAdbCount;
   const estimatedDiskPerHourMb = continuousVideoCount * 1400 + timelapsePhotoCount * 25;
 
   return (
@@ -982,7 +1000,7 @@ export const DeviceManagerTab: React.FC<DeviceManagerTabProps> = ({
 
             {activeWebcamPreview && (
               <div className="relative rounded-xl overflow-hidden border border-cyan-800/60 bg-black aspect-video max-h-56 mx-auto">
-                <video ref={(ref) => setVideoElementRef(ref)} autoPlay playsInline muted className="w-full h-full object-cover" />
+                <video ref={webcamVideoRef} autoPlay playsInline muted className="w-full h-full object-cover" />
                 <div className="absolute top-2 left-2 bg-black/70 px-2 py-0.5 rounded text-[10px] text-cyan-300 font-mono">
                   STREAM REAL DA CÂMERA CONECTADA
                 </div>

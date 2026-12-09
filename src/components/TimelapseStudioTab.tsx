@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Film,
   Sliders,
@@ -65,7 +65,7 @@ interface TimelapseStudioTabProps {
   session: SessionMetadata | null;
   onOpenDocsModal: () => void;
   capturedPhotos?: (AdbPhotoEvent | SessionPhotoItem)[];
-  onSelectSession?: (session: SessionMetadata) => void;
+  onSelectSession?: (session: SessionMetadata | null) => void;
   baseOutputDir?: string;
   setBaseOutputDir?: React.Dispatch<React.SetStateAction<string>>;
 }
@@ -93,6 +93,19 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
   const [folderInputVal, setFolderInputVal] = useState(baseOutputDir);
   const [folderSavedMsg, setFolderSavedMsg] = useState<string | null>(null);
   const [activeProject, setActiveProject] = useState<ProjectItem | null>(null);
+  const [pendingDeleteProject, setPendingDeleteProject] = useState<{ path: string; name: string } | null>(null);
+  const [isDeletingProject, setIsDeletingProject] = useState(false);
+  const [deleteFeedback, setDeleteFeedback] = useState<string | null>(null);
+  const quickPreviewBlobRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (quickPreviewBlobRef.current && quickPreviewBlobRef.current.startsWith('blob:')) {
+        URL.revokeObjectURL(quickPreviewBlobRef.current);
+        quickPreviewBlobRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setFolderInputVal(baseOutputDir);
@@ -407,30 +420,44 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
     }
   };
 
-  // Excluir projeto liberando handles de mídia e subprocessos
-  const handleDeleteProject = async (projPath?: string, projName?: string) => {
+  // Solicita confirmação visual segura antes de enviar projeto para a Lixeira
+  const handleDeleteProject = (projPath?: string, projName?: string) => {
     const targetPath = projPath || activeProject?.path || session?.sessionPath;
     if (!targetPath) return;
 
     const label = projName || activeProject?.name || targetPath;
-    if (!confirm(`Deseja realmente excluir todos os arquivos do projeto "${label}" do disco?`)) {
-      return;
-    }
+    setPendingDeleteProject({ path: targetPath, name: label });
+  };
+
+  // Executa a movimentação segura para a Lixeira do Windows (ou _Lixeira_Projetos)
+  const confirmDeleteProject = async () => {
+    if (!pendingDeleteProject) return;
+    const { path: targetPath } = pendingDeleteProject;
+    setIsDeletingProject(true);
 
     try {
-      // Libera handles de vídeo abertos no WebView2 antes de remover a pasta
+      // Libera handles de vídeo abertos no WebView2 antes de mover a pasta
       setRenderedVideoUrl(null);
       setRenderedVideoFilename(null);
+      setProjectRenderedVideos([]);
       setLoadedSessionPhotos([]);
 
-      await bridge.deleteProject(targetPath);
+      const resultMsg = await bridge.deleteProject(targetPath);
       const updated = projects.filter((p) => p.path !== targetPath);
       setProjects(updated);
       if (activeProject?.path === targetPath) {
         setActiveProject(updated[0] || null);
       }
+      if (session?.sessionPath === targetPath && onSelectSession) {
+        onSelectSession(null);
+      }
+      setPendingDeleteProject(null);
+      setDeleteFeedback(resultMsg || 'Projeto movido com segurança para a Lixeira.');
+      setTimeout(() => setDeleteFeedback(null), 6500);
     } catch (err: any) {
-      alert(`Erro ao excluir arquivos do projeto: ${err.message || err}`);
+      alert(`Erro ao mover projeto para a lixeira: ${err.message || err}`);
+    } finally {
+      setIsDeletingProject(false);
     }
   };
 
@@ -491,6 +518,11 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
     // multi_cam_grid
     const selected: string[] = [];
     if (includedTransmissions['celular_adb'] ?? true) selected.push('fotos_celular');
+    (adbConfig?.devices || []).forEach((dev) => {
+      if (dev.enabled && (includedTransmissions[dev.id] ?? true)) {
+        selected.push(`fotos_${dev.id}`);
+      }
+    });
     cameras.forEach((cam) => {
       if (includedTransmissions[cam.id] ?? true) {
         selected.push(`fotos_${cam.id}`);
@@ -731,6 +763,10 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
         (pct) => setPreviewProgress(pct)
       );
       setPreviewProgress(100);
+      if (quickPreviewBlobRef.current && quickPreviewBlobRef.current !== res.videoUrl && quickPreviewBlobRef.current.startsWith('blob:')) {
+        URL.revokeObjectURL(quickPreviewBlobRef.current);
+      }
+      quickPreviewBlobRef.current = res.videoUrl.startsWith('blob:') ? res.videoUrl : null;
       setIsCurrentVideoQuickPreview(true);
       setRenderedVideoFilename(res.filename);
       setRenderedVideoUrl(res.videoUrl);
@@ -968,10 +1004,10 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
               <button
                 onClick={() => handleDeleteProject()}
                 className="px-3 py-2 bg-rose-950/80 hover:bg-rose-900 text-rose-300 rounded-xl border border-rose-800/80 transition-colors flex items-center gap-1.5 font-medium"
-                title="Liberar processos e excluir pasta deste projeto do disco"
+                title="Envia com segurança a pasta deste projeto para a Lixeira do Windows (restaurável)"
               >
                 <Trash2 className="w-3.5 h-3.5 text-rose-400" />
-                <span>Excluir Projeto</span>
+                <span>Mover para Lixeira</span>
               </button>
             )}
 
@@ -986,6 +1022,21 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
             )}
           </div>
         </div>
+
+        {deleteFeedback && (
+          <div className="p-3 rounded-xl bg-emerald-950/70 border border-emerald-600/60 text-xs text-emerald-200 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>{deleteFeedback}</span>
+            </div>
+            <button
+              onClick={() => setDeleteFeedback(null)}
+              className="text-emerald-400 hover:text-white text-xs px-1"
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
         {/* Barra de Configuração do Local da Pasta de Salvamento */}
         {showFolderConfigBar && (
@@ -1853,6 +1904,34 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
                       />
                       <span>📱 Celular ({phoneFrameCount})</span>
                     </label>
+                    {(adbConfig?.devices || [])
+                      .filter((d) => d.enabled)
+                      .map((dev) => {
+                        const cnt = allPhotos.filter(
+                          (p: any) => p.cameraId === dev.id || p.filename?.includes(dev.id)
+                        ).length;
+                        return (
+                          <label
+                            key={dev.id}
+                            className="flex items-center gap-1.5 cursor-pointer text-slate-200 font-mono text-[11px]"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={includedTransmissions[dev.id] ?? true}
+                              onChange={(e) =>
+                                setIncludedTransmissions((prev) => ({
+                                  ...prev,
+                                  [dev.id]: e.target.checked,
+                                }))
+                              }
+                              className="rounded accent-cyan-400"
+                            />
+                            <span>
+                              📱 {dev.name} ({cnt})
+                            </span>
+                          </label>
+                        );
+                      })}
                     {cameras.map((cam) => {
                       const cnt = allPhotos.filter(
                         (p: any) => p.cameraId === cam.id || p.filename?.includes(cam.id)
@@ -2169,7 +2248,7 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
                             handleDeleteProject(proj.path, proj.name);
                           }}
                           className="p-2 rounded-lg bg-rose-950/80 hover:bg-rose-900 text-rose-300 border border-rose-800/60"
-                          title="Excluir arquivos do projeto"
+                          title="Mover projeto para a Lixeira"
                         >
                           <Trash2 className="w-3.5 h-3.5 text-rose-400" />
                         </button>
@@ -2196,6 +2275,63 @@ export const TimelapseStudioTab: React.FC<TimelapseStudioTabProps> = ({
                 className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-medium"
               >
                 Fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================================================== */}
+      {/* MODAL: CONFIRMAÇÃO SEGURA DE ENVIO PARA A LIXEIRA        */}
+      {/* ======================================================== */}
+      {pendingDeleteProject && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+          <div className="bg-slate-900 border border-rose-800/70 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-rose-950/90 text-rose-400 border border-rose-800/70">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-white">Mover Projeto para a Lixeira?</h3>
+                  <p className="text-[11px] text-slate-400">Exclusão segura com recuperação</p>
+                </div>
+              </div>
+              <button
+                onClick={() => !isDeletingProject && setPendingDeleteProject(null)}
+                className="p-1 text-slate-400 hover:text-white rounded-lg"
+                disabled={isDeletingProject}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-3 space-y-1 text-xs">
+              <p className="font-bold text-white truncate">{pendingDeleteProject.name}</p>
+              <p className="text-[11px] text-slate-400 font-mono break-all">{pendingDeleteProject.path}</p>
+            </div>
+
+            <div className="bg-emerald-950/40 border border-emerald-800/60 rounded-xl p-3 text-xs text-emerald-200 leading-relaxed">
+              <strong className="text-emerald-300">Proteção ativa:</strong> a pasta não será apagada permanentemente. Ela será enviada para a <strong>Lixeira do Windows</strong> (ou para a pasta <code className="font-mono text-emerald-300">_Lixeira_Projetos</code>), permitindo restaurar tudo caso você mude de ideia.
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteProject(null)}
+                disabled={isDeletingProject}
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-medium disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteProject}
+                disabled={isDeletingProject}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isDeletingProject ? 'Movendo...' : 'Sim, Mover para Lixeira'}</span>
               </button>
             </div>
           </div>

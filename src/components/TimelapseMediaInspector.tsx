@@ -84,6 +84,7 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
   const [resolvedVideoSrc, setResolvedVideoSrc] = useState<string>('');
   const [isVideoLoading, setIsVideoLoading] = useState<boolean>(false);
   const activeBlobUrlRef = useRef<string | null>(null);
+  const videoLoadSeqRef = useRef<number>(0);
 
   // Verificação e Integridade
   const [isCheckingIntegrity, setIsCheckingIntegrity] = useState(false);
@@ -93,7 +94,6 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
 
   // Scrubber de Fotos / Frames
   const [currentFrameIdx, setCurrentFrameIdx] = useState(0);
-  const totalFrames = capturedPhotos.length;
 
   // Filtro de câmera nas fotos
   const getNormalizedCamId = (p: any): string => {
@@ -108,6 +108,15 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
     if (selectedCameraFilter === 'all') return true;
     return getNormalizedCamId(p) === selectedCameraFilter;
   });
+
+  // Mantém currentFrameIdx dentro dos limites quando o filtro ou o projeto mudar
+  useEffect(() => {
+    if (filteredPhotos.length === 0) {
+      if (currentFrameIdx !== 0) setCurrentFrameIdx(0);
+    } else if (currentFrameIdx >= filteredPhotos.length) {
+      setCurrentFrameIdx(filteredPhotos.length - 1);
+    }
+  }, [filteredPhotos.length, currentFrameIdx]);
 
   const activePhoto = filteredPhotos[currentFrameIdx] || filteredPhotos[0];
 
@@ -136,6 +145,7 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
 
   // Carrega o vídeo MP4 do disco para Blob URL em memória para reprodução no WebView2
   const loadVideoIntoPlayer = async (overrideDiskPath?: string) => {
+    const reqId = ++videoLoadSeqRef.current;
     const diskPath = getDiskVideoPath(overrideDiskPath);
     if (!diskPath) {
       setResolvedVideoSrc('');
@@ -155,6 +165,12 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
     setIsVideoLoading(true);
     try {
       const blobUrl = await bridge.getVideoBlobUrl(diskPath);
+      if (reqId !== videoLoadSeqRef.current) {
+        if (blobUrl && blobUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(blobUrl);
+        }
+        return;
+      }
       if (blobUrl) {
         if (activeBlobUrlRef.current && activeBlobUrlRef.current !== blobUrl) {
           URL.revokeObjectURL(activeBlobUrlRef.current);
@@ -169,12 +185,15 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
     } catch (e) {
       console.warn('Erro ao carregar vídeo para reprodução:', e);
     } finally {
-      setIsVideoLoading(false);
+      if (reqId === videoLoadSeqRef.current) {
+        setIsVideoLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     return () => {
+      videoLoadSeqRef.current += 1;
       if (activeBlobUrlRef.current) {
         URL.revokeObjectURL(activeBlobUrlRef.current);
         activeBlobUrlRef.current = null;
@@ -320,17 +339,26 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
     }
   };
 
-  // Controles do reprodutor de vídeo
+  // Controles do reprodutor de vídeo e do scrubber de frames
   const togglePlay = () => {
+    if (activeMode === 'frames') {
+      if (filteredPhotos.length === 0) return;
+      setIsPlaying((prev) => !prev);
+      return;
+    }
     if (!videoRef.current) return;
     if (isPlaying) {
       videoRef.current.pause();
+      setIsPlaying(false);
     } else {
-      videoRef.current.play().catch((err) => {
-        console.warn('Erro ao reproduzir:', err);
-      });
+      videoRef.current
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch((err) => {
+          console.warn('Erro ao reproduzir:', err);
+          setIsPlaying(false);
+        });
     }
-    setIsPlaying(!isPlaying);
   };
 
   const handleTimeUpdate = () => {
@@ -853,20 +881,31 @@ export const TimelapseMediaInspector: React.FC<TimelapseMediaInspectorProps> = (
           <div className="pt-2 border-t border-slate-800/80">
             <p className="text-[10px] text-slate-500 mb-1.5 font-mono">TIRA DE FRAMES (MINIATURAS):</p>
             <div className="flex items-center gap-2 overflow-x-auto pb-2 scrollbar-thin scrollbar-thumb-slate-700">
-              {filteredPhotos.slice(0, 40).map((photo, idx) => (
-                <button
-                  key={idx}
-                  onClick={() => setCurrentFrameIdx(idx)}
-                  className={`relative shrink-0 rounded-lg overflow-hidden border-2 transition-all w-16 h-10 bg-black ${
-                    currentFrameIdx === idx ? 'border-cyan-400 scale-105 shadow-md' : 'border-slate-800 opacity-60 hover:opacity-100'
-                  }`}
-                >
-                  <img src={photo.previewUrl} alt="" className="w-full h-full object-cover" />
-                  <span className="absolute bottom-0 right-0 bg-black/80 text-[8px] font-mono text-white px-1">
-                    #{idx + 1}
-                  </span>
-                </button>
-              ))}
+              {filteredPhotos.slice(0, 40).map((photo, idx) => {
+                const thumbSrc =
+                  photo.previewUrl ||
+                  convertLocalFileSrc((photo as any).fullPath || (photo as any).localPath);
+                return (
+                  <button
+                    key={photo.filename || idx}
+                    onClick={() => setCurrentFrameIdx(idx)}
+                    className={`relative shrink-0 rounded-lg overflow-hidden border-2 transition-all w-16 h-10 bg-black ${
+                      currentFrameIdx === idx ? 'border-cyan-400 scale-105 shadow-md' : 'border-slate-800 opacity-60 hover:opacity-100'
+                    }`}
+                  >
+                    {thumbSrc ? (
+                      <img src={thumbSrc} alt="" loading="lazy" className="w-full h-full object-cover" />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-[9px] text-slate-500 font-mono">
+                        #{idx + 1}
+                      </div>
+                    )}
+                    <span className="absolute bottom-0 right-0 bg-black/80 text-[8px] font-mono text-white px-1">
+                      #{idx + 1}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}

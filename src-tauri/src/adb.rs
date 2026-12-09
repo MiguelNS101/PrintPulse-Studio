@@ -484,7 +484,7 @@ impl AdbManager {
     }
 
     /// Testa a conexão do ADB e retorna o dispositivo conectado e online
-    pub async fn test_connection(wifi_addr: Option<&str>) -> Result<AdbDeviceInfo, String> {
+    pub async fn test_connection(wifi_addr: Option<&str>, allow_lan_fallback: bool) -> Result<AdbDeviceInfo, String> {
         let _ = crate::process_utils::ensure_adb_installed().await?;
         let mut target_wifi: Option<String> = None;
 
@@ -511,21 +511,28 @@ impl AdbManager {
 
                 log::info!("[ADB connect] {}", combined.trim());
 
-                // Se o IP informado recusar ou mudar via DHCP, tenta buscar automaticamente na sub-rede!
+                // Se o IP informado recusar ou mudar via DHCP, tenta buscar automaticamente na sub-rede apenas no modo principal
                 if combined.contains("Connection refused")
                     || combined.contains("cannot connect")
                     || combined.contains("failed to connect")
                     || combined.contains("No route to host")
                 {
-                    let discovered = Self::scan_lan_for_adb_port(Some(&target)).await;
-                    for cand in &discovered {
-                        let _ = create_async_command("adb").args(["connect", cand]).output().await;
-                    }
-                    if let Some(first_found) = discovered.first() {
-                        target_wifi = Some(first_found.clone());
+                    if allow_lan_fallback {
+                        let discovered = Self::scan_lan_for_adb_port(Some(&target)).await;
+                        for cand in &discovered {
+                            let _ = create_async_command("adb").args(["connect", cand]).output().await;
+                        }
+                        if let Some(first_found) = discovered.first() {
+                            target_wifi = Some(first_found.clone());
+                        } else {
+                            return Err(format!(
+                                "Não foi possível conectar ao IP {} e nenhum outro IP respondeu na porta 5555. Conecte o celular via cabo USB uma vez e clique em 'Auto-Detectar Celular' para ativar o modo sem fio automaticamente.",
+                                target
+                            ));
+                        }
                     } else {
                         return Err(format!(
-                            "Não foi possível conectar ao IP {} e nenhum outro IP respondeu na porta 5555. Conecte o celular via cabo USB uma vez e clique em 'Auto-Detectar Celular' para ativar o modo sem fio automaticamente.",
+                            "Não foi possível conectar ao celular extra em {}. Verifique o IP/porta 5555 e se o aparelho está na mesma rede Wi-Fi.",
                             target
                         ));
                     }
@@ -548,8 +555,8 @@ impl AdbManager {
             }
         }
 
-        // Se ainda não houver nenhum online, faz varredura rápida na rede local (porta 5555)
-        if !devices.iter().any(|d| d.is_connected) {
+        // Se ainda não houver nenhum online, faz varredura rápida na rede local (apenas se fallback habilitado)
+        if allow_lan_fallback && !devices.iter().any(|d| d.is_connected) {
             let discovered = Self::scan_lan_for_adb_port(target_wifi.as_deref()).await;
             for cand in &discovered {
                 let _ = create_async_command("adb").args(["connect", cand]).output().await;
@@ -563,11 +570,18 @@ impl AdbManager {
 
         // 1. Prioriza dispositivo ONLINE ("device") que corresponda ao IP Wi-Fi solicitado (se informado)
         let selected_online = if let Some(ref target) = target_wifi {
-            devices
-                .iter()
-                .find(|d| d.is_connected && d.serial == *target)
-                .or_else(|| devices.iter().find(|d| d.is_connected))
-                .cloned()
+            if allow_lan_fallback {
+                devices
+                    .iter()
+                    .find(|d| d.is_connected && d.serial == *target)
+                    .or_else(|| devices.iter().find(|d| d.is_connected))
+                    .cloned()
+            } else {
+                devices
+                    .iter()
+                    .find(|d| d.is_connected && d.serial == *target)
+                    .cloned()
+            }
         } else {
             devices
                 .iter()
@@ -777,10 +791,17 @@ impl AdbManager {
             .map(|m| m.len())
             .unwrap_or(0);
 
+        let found_ext = std::path::Path::new(&found_filename)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("jpg")
+            .to_lowercase();
+        let preview_mime = if found_ext == "png" { "image/png" } else { "image/jpeg" };
+
         let preview_url = match tokio::fs::read(&local_target_path).await {
             Ok(bytes) => {
                 use base64::prelude::*;
-                Some(format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&bytes)))
+                Some(format!("data:{};base64,{}", preview_mime, BASE64_STANDARD.encode(&bytes)))
             }
             Err(_) => None,
         };
@@ -1117,9 +1138,10 @@ impl AdbManager {
 
                                                 if has_valid_header && (has_eoi_in_tail || size_stabilized || attempt >= 1) {
                                                     let size_bytes = len as u64;
+                                                    let preview_mime = if lower.ends_with(".png") { "image/png" } else { "image/jpeg" };
                                                     let preview_url = {
                                                         use base64::prelude::*;
-                                                        Some(format!("data:image/jpeg;base64,{}", BASE64_STANDARD.encode(&file_bytes)))
+                                                        Some(format!("data:{};base64,{}", preview_mime, BASE64_STANDARD.encode(&file_bytes)))
                                                     };
 
                                                     let event = AdbPhotoEvent {

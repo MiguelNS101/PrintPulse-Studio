@@ -189,7 +189,13 @@ export class ConfigStorage {
         this.saveAdbIp(resolvedIp);
       }
 
-      // Salva preservando dados de configuração sem travar status de conexão transitório
+      // Salva preservando dados de configuração e celulares extras sem travar status de conexão transitório
+      const storedDevices = Array.isArray(config.devices)
+        ? config.devices.map((d) => ({
+            ...d,
+            isConnected: false,
+          }))
+        : [];
       const toStore: AdbConfig = {
         enabled: config.enabled ?? true,
         connectionMode: config.connectionMode || 'usb',
@@ -200,6 +206,7 @@ export class ConfigStorage {
         deviceModel: config.deviceModel,
         serial: config.serial,
         batteryLevel: config.batteryLevel,
+        devices: storedDevices,
       };
       localStorage.setItem(STORAGE_KEYS.ADB_CONFIG, JSON.stringify(toStore));
       this.touchLastSaved();
@@ -217,11 +224,18 @@ export class ConfigStorage {
       const data = localStorage.getItem(STORAGE_KEYS.ADB_CONFIG);
       if (data) {
         const parsed = JSON.parse(data);
+        const parsedDevices = Array.isArray(parsed.devices)
+          ? parsed.devices.map((d: any) => ({
+              ...d,
+              isConnected: false,
+            }))
+          : defaultConfig.devices || [];
         return {
           ...defaultConfig,
           ...parsed,
           wifiAddress: (parsed.wifiAddress || '').trim() || savedIp || defaultConfig.wifiAddress,
           isConnected: false, // Inicializa desconectado até novo teste
+          devices: parsedDevices,
         };
       }
       if (savedIp) {

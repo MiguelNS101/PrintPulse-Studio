@@ -24,7 +24,7 @@ import {
   DesktopNotificationEvent,
   PreCheckItem,
 } from './types';
-import { TauriBridge } from './services/tauriBridge';
+import { TauriBridge, isTauriEnvironment } from './services/tauriBridge';
 import { ConfigStorage } from './services/storage';
 
 const DEFAULT_ADB_CONFIG: AdbConfig = {
@@ -144,10 +144,13 @@ export default function App() {
             const diskAdb = diskConfig.adbConfig;
             setAdbConfig((prev) => {
               const savedIp = ConfigStorage.getLastAdbIp();
+              const mergedDevices =
+                diskAdb.devices && diskAdb.devices.length > 0 ? diskAdb.devices : prev.devices || [];
               const merged = {
                 ...prev,
                 ...diskAdb,
                 wifiAddress: diskAdb.wifiAddress?.trim() || prev.wifiAddress || savedIp || '',
+                devices: mergedDevices,
                 isConnected: false,
               };
               ConfigStorage.saveAdbConfig(merged);
@@ -320,7 +323,13 @@ export default function App() {
         'printer',
         `Impressora '${cfg.name}' conectada! Monitoramento em 2º plano ativo (Camada #${telemetry.currentLayer}/${telemetry.totalLayers}).`
       );
-    } catch {
+    } catch (err: any) {
+      if (isTauriEnvironment()) {
+        const msg = err?.message || String(err);
+        bridge.addLog('error', 'printer', `Falha ao conectar à impressora '${cfg.name}': ${msg}`);
+        setPrinterTelemetry(null);
+        throw new Error(msg);
+      }
       // Fallback para preview web se fora do ambiente nativo
       setPrinterTelemetry({
         state: 'PRINTING',
@@ -345,7 +354,8 @@ export default function App() {
   // Iniciar Sessão
   const handleStartSession = async () => {
     try {
-      const newSession = await bridge.startSession(cameras, baseOutputDir, powerSaving);
+      const hasAdbEnabled = adbConfig.enabled || (adbConfig.devices || []).some((d) => d.enabled);
+      const newSession = await bridge.startSession(cameras, baseOutputDir, powerSaving, hasAdbEnabled);
       setSession(newSession);
       setActiveTab('live');
     } catch (err: any) {
@@ -377,7 +387,14 @@ export default function App() {
         setCapturedPhotos((prev) => [photo, ...prev.filter((p) => p.filename !== photo.filename)]);
       }
 
-      setSession((prev) => (prev ? { ...prev, totalSnapshots: prev.totalSnapshots + 1 } : null));
+      setSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              totalSnapshots: Math.max(prev.totalSnapshots + 1, photo?.snapshotIndex || 0),
+            }
+          : null
+      );
 
       if (printerTelemetry) {
         const nextProgress = Math.min(100, Number(((currentLayer / printerTelemetry.totalLayers) * 100).toFixed(1)));
@@ -524,6 +541,7 @@ export default function App() {
           <LiveMonitoringTab
             cameras={cameras}
             adbConfig={adbConfig}
+            setAdbConfig={setAdbConfig}
             session={session}
             onStartSession={handleStartSession}
             onStopSession={handleStopSession}
